@@ -50,6 +50,7 @@ jobs:
             third-party/libdisplaydevice \
             third-party/libvirtualdisplay \
             third-party/libvirtualdisplay-linux \
+            third-party/libvirtualgamepad \
             third-party/moonlight-common-c \
             third-party/nanors \
             third-party/nv-codec-headers \
