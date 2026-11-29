@@ -5383,6 +5383,34 @@ Enables WGC pacing smoothing so capture re-anchors to the pacing grid instead of
 
 Lets GPU encoders read each Windows Graphics Capture frame directly from the capture helper's shared texture instead of from a host-side snapshot copy. This removes one full-frame GPU copy and one hand-off between the capture and encoder devices per frame, which shortens and steadies host processing latency. Defaults to `enabled`; set `disabled` to restore the previous copy path. Software encoding and DXGI capture are unaffected; `wgcc` (constant) capture and PyroWave always use the copy path.
 
+### stereo_depth_mode
+
+Default host-side Stereo 3D processing mode (`off`, `rgbd_half`, `rgbd_full`, `sbs_half`, `sbs_full`, `native_half`). Default: `off`. Connected clients can override this per launch request via `stereo3d`.
+
+### stereo_depth_fps
+
+Target depth estimation rate in frames per second (`0`–`120`; `0` matches the stream frame rate). Default: `30`. Can be overridden per launch request via `stereo3dDepthFps`.
+
+### stereo_depth_hud_flatten
+
+Flatten static HUD and UI overlays to zero parallax during depth synthesis (`enabled` or `disabled`). Default: `enabled`. Can be overridden per launch request via `stereo3dHudFlatten`.
+
+### stereo_depth_hud_strength
+
+Strength of static HUD flattening (`0`–`100`). Default: `85`. Can be overridden per launch request via `stereo3dHudStrength`.
+
+### stereo_depth_render_scale
+
+Virtual display supersampling multiplier (`1`–`3`) used for half-resolution Stereo 3D modes (`rgbd_half`, `native_half`). Default: `2`. Can be overridden per launch request via `stereo3dRenderScale`.
+
+### stereo_depth_bridge_port
+
+Localhost TCP port (`0`–`65535`; `0` disables) for the Vibepollo Stereo 3D control bridge used by plugins such as ReShade SuperDepth3D. Default: `47995`.
+
+### stereo_depth_model_dir
+
+Optional directory containing Depth-Anything-V2 ncnn `.param` and `.bin` model files for GPU AI depth estimation. Leave empty to use default model search paths or fall back to the heuristic depth estimator.
+
 ### auto_capture_sink
 
 Automatically selects the audio capture sink when no explicit virtual sink is configured.

@@ -125,9 +125,11 @@ namespace video {
 @@COLOR_FUNCTIONS@@
 }
 namespace platf {
+  struct stereo_depth_config_t {};
   struct encode_device_t {
     virtual ~encode_device_t() = default;
     virtual bool supports_rtx_hdr() const { return false; }
+    virtual void configure_stereo_depth(const stereo_depth_config_t &) {}
     video::sunshine_colorspace_t colorspace;
     bool rtx_hdr_active{}, hdr_metadata_valid{};
     SS_HDR_METADATA hdr_metadata{};
@@ -232,6 +234,7 @@ namespace video {
   };
   constexpr unsigned YUV444_SUPPORT=1;
   namespace logging { auto bracket(auto value) { return value; } }
+  inline platf::stereo_depth_config_t make_stereo_depth_config(const config_t &) { return {}; }
 @@MAKE_ENCODE_DEVICE@@
   struct capture_ctx_t {
     config_t config;

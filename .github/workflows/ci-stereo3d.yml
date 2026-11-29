@@ -91,7 +91,8 @@ jobs:
       - name: Build Vibepollo Stereo3D host binary
         run: |
           cmake --build build --target sunshine -j
-          ./build/vibepollo --version
+          chmod a+rx . build
+          runuser -u nobody -- ./build/vibepollo --version
           test -s build/generated-src/shaders/rgb2yuv_rgbd.spv.inc
 
       - name: Verify non-Stereo3D build compatibility (-USUNSHINE_BUILD_STEREO_DEPTH)
