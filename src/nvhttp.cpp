@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -73,6 +74,7 @@
 #include "pyrowave_protocol.h"
 #include "pyrowave_udp_probe.h"
 #include "state_storage.h"
+#include "stereo3d_control.h"
 #include "paired_state_policy.h"
 #include "state_storage_policy.h"
 #include "update.h"
@@ -105,6 +107,10 @@
 #include "video.h"
 #include "webrtc_stream.h"
 #include "zwpad.h"
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  #include <stereo3d/stereo_depth.hpp>
+#endif
 
 using namespace std::literals;
 
@@ -3464,6 +3470,99 @@ namespace nvhttp {
         }
       }
 
+      {
+        auto find_opt_arg = [&](const char *key) -> std::optional<std::string_view> {
+          const auto it = args.find(key);
+          if (it == args.end() || it->second.empty()) {
+            return std::nullopt;
+          }
+          return it->second;
+        };
+        auto parse_float_arg = [&](const char *key, float fallback, float lo, float hi) -> float {
+          const auto it = args.find(key);
+          if (it == args.end() || it->second.empty()) {
+            return fallback;
+          }
+          char *end = nullptr;
+          const float val = std::strtof(it->second.c_str(), &end);
+          if (end == it->second.c_str() || !std::isfinite(val)) {
+            return fallback;
+          }
+          return std::clamp(val, lo, hi);
+        };
+
+        const auto stereo_mode_sv = find_opt_arg("stereo3d").value_or(config::video.stereo_depth_mode);
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+        const auto stereo_mode = stereo3d::parse_stereo_mode(stereo_mode_sv);
+        launch_session->stereo_depth_mode = static_cast<int>(stereo_mode);
+#else
+        if (stereo_mode_sv == "native_half" || stereo_mode_sv == "passthrough_half" || stereo_mode_sv == "5") {
+          launch_session->stereo_depth_mode = 5;
+        } else {
+          launch_session->stereo_depth_mode = 0;
+        }
+#endif
+        launch_session->stereo_depth_output = stereo3d_control::normalize_output_name(
+          find_opt_arg("stereo3dOutput").value_or(""),
+          launch_session->stereo_depth_mode
+        );
+
+        const int req_depth_fps = find_opt_arg("stereo3dDepthFps")
+                                    ? static_cast<int>(util::from_view(*find_opt_arg("stereo3dDepthFps")))
+                                    : config::video.stereo_depth_fps;
+        launch_session->stereo_depth_fps = std::clamp(req_depth_fps, 0, 120);
+
+        launch_session->stereo_depth_hud_flatten = find_opt_arg("stereo3dHudFlatten")
+                                                     ? (util::from_view(*find_opt_arg("stereo3dHudFlatten")) != 0)
+                                                     : config::video.stereo_depth_hud_flatten;
+
+        const int hud_pct = find_opt_arg("stereo3dHudStrength")
+                              ? static_cast<int>(util::from_view(*find_opt_arg("stereo3dHudStrength")))
+                              : config::video.stereo_depth_hud_strength;
+        launch_session->stereo_depth_hud_strength =
+          static_cast<float>(std::clamp(hud_pct, 0, 100)) / 100.0f;
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+        const int default_scale = (stereo_mode == stereo3d::StereoMode::RgbdHalf ||
+                                   stereo_mode == stereo3d::StereoMode::NativeHalf)
+                                    ? config::video.stereo_depth_render_scale
+                                    : 1;
+#else
+        const int default_scale = (launch_session->stereo_depth_mode == 5)
+                                    ? config::video.stereo_depth_render_scale
+                                    : 1;
+#endif
+        const int req_scale = find_opt_arg("stereo3dRenderScale")
+                                ? static_cast<int>(util::from_view(*find_opt_arg("stereo3dRenderScale")))
+                                : default_scale;
+        launch_session->stereo_depth_render_scale = std::clamp(req_scale, 1, 3);
+        launch_session->stereo_depth_separation = parse_float_arg("stereo3dSeparation", 0.035f, 0.005f, 0.080f);
+        launch_session->stereo_depth_convergence = parse_float_arg("stereo3dConvergence", 0.50f, 0.0f, 1.0f);
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+        if (stereo_mode != stereo3d::StereoMode::Off &&
+            !launch_session->resolution_override &&
+            launch_session->width > 0 &&
+            launch_session->height > 0) {
+          const auto render_res = stereo3d::compute_render_resolution(
+            launch_session->width,
+            launch_session->height,
+            stereo_mode,
+            launch_session->stereo_depth_render_scale
+          );
+          if (render_res.width != launch_session->width || render_res.height != launch_session->height) {
+            launch_session->resolution_override = rtsp_stream::launch_session_t::resolution_override_t {
+              .width = render_res.width,
+              .height = render_res.height,
+            };
+            BOOST_LOG(info) << "Stereo3D (" << stereo3d::stereo_mode_name(stereo_mode)
+                            << "): decoupled display " << render_res.width << "x" << render_res.height
+                            << " -> stream " << launch_session->width << "x" << launch_session->height;
+          }
+        }
+#endif
+      }
+
       // Encrypted RTSP is enabled with client reported corever >= 1.
       const auto corever = util::from_view(get_arg(args, "corever", "0"));
       if (corever >= 1) {
@@ -4292,6 +4391,11 @@ namespace nvhttp {
       tree.put("root.VirtualDisplayDriverReady", false);
       tree.put("root.VirtualDisplayHDRCapable", false);
 #endif
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      tree.put("root.Stereo3DVersion", 1);
+      tree.put("root.Stereo3DModes", "rgbd_half,rgbd_full,sbs_half,sbs_full,native_half");
+#endif
+      tree.put("root.Stereo3DControl", 1);
 
       // Only include the MAC address for requests sent from paired clients over HTTPS.
       // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
@@ -5311,6 +5415,19 @@ launch_session->exact_target_hold.reset();
           tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
           return;
         }
+        stereo3d_control::begin_session(
+          launch_session->stereo_depth_mode,
+          launch_session->stereo_depth_output,
+          launch_session->stereo_depth_separation,
+          launch_session->stereo_depth_convergence,
+          launch_session->stereo_depth_hud_flatten,
+          launch_session->stereo_depth_hud_strength,
+          launch_session->stereo_depth_fps,
+          launch_session->stereo_depth_render_scale,
+          launch_session->width,
+          launch_session->height,
+          !launch_session->client_name.empty() ? std::string_view(launch_session->client_name) : std::string_view(launch_session->device_name)
+        );
         keep_runtime_overrides = true;
         if (launch_session->role != remote_session::role_e::monitor) {
           remember_remote_owner(
@@ -5933,6 +6050,19 @@ launch_session->exact_target_hold.reset();
         tree.put("root.gamesession", 0);
         return;
       }
+      stereo3d_control::begin_session(
+        launch_session->stereo_depth_mode,
+        launch_session->stereo_depth_output,
+        launch_session->stereo_depth_separation,
+        launch_session->stereo_depth_convergence,
+        launch_session->stereo_depth_hud_flatten,
+        launch_session->stereo_depth_hud_strength,
+        launch_session->stereo_depth_fps,
+        launch_session->stereo_depth_render_scale,
+        launch_session->width,
+        launch_session->height,
+        !launch_session->client_name.empty() ? std::string_view(launch_session->client_name) : std::string_view(launch_session->device_name)
+      );
 #if defined(_WIN32) || defined(__linux__)
       virtual_display_teardown_guard.disable();
 #endif
@@ -6678,6 +6808,19 @@ launch_session->exact_target_hold.reset();
       tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
       return;
     }
+    stereo3d_control::begin_session(
+      launch_session->stereo_depth_mode,
+      launch_session->stereo_depth_output,
+      launch_session->stereo_depth_separation,
+      launch_session->stereo_depth_convergence,
+      launch_session->stereo_depth_hud_flatten,
+      launch_session->stereo_depth_hud_strength,
+      launch_session->stereo_depth_fps,
+      launch_session->stereo_depth_render_scale,
+      launch_session->width,
+      launch_session->height,
+      !launch_session->client_name.empty() ? std::string_view(launch_session->client_name) : std::string_view(launch_session->device_name)
+    );
 #ifdef _WIN32
     if (retained_recovery_pending) {
       // The handler owns stream_lifecycle_mutex() from before the old capture
@@ -7037,6 +7180,207 @@ launch_session->exact_target_hold.reset();
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "application/json");
     response->write(SimpleWeb::StatusCode::success_ok, body, headers);
+    response->close_connection_after_response = true;
+  }
+
+  namespace {
+    std::optional<bool> parse_bool_str(std::string_view v) {
+      if (v == "1"sv || v == "true"sv || v == "TRUE"sv || v == "yes"sv || v == "on"sv) {
+        return true;
+      }
+      if (v == "0"sv || v == "false"sv || v == "FALSE"sv || v == "no"sv || v == "off"sv) {
+        return false;
+      }
+      return std::nullopt;
+    }
+
+    std::optional<float> parse_float_str(std::string_view v) {
+      if (v.empty()) {
+        return std::nullopt;
+      }
+      std::string s(v);
+      char *end = nullptr;
+      const float val = std::strtof(s.c_str(), &end);
+      if (end == s.c_str() || !std::isfinite(val)) {
+        return std::nullopt;
+      }
+      return val;
+    }
+
+    std::optional<int> parse_stereo_mode_arg(std::string_view v) {
+      if (v.empty()) {
+        return std::nullopt;
+      }
+      if (v == "off"sv || v == "0"sv) return 0;
+      if (v == "rgbd_half"sv || v == "rgbd"sv || v == "1"sv) return 1;
+      if (v == "rgbd_full"sv || v == "2"sv) return 2;
+      if (v == "sbs_half"sv || v == "sbs"sv || v == "3"sv) return 3;
+      if (v == "sbs_full"sv || v == "4"sv) return 4;
+      if (v == "native_half"sv || v == "passthrough_half"sv || v == "5"sv) return 5;
+      return std::nullopt;
+    }
+
+    std::string json_error_body(std::string_view message) {
+      std::string escaped;
+      escaped.reserve(message.size() + 32);
+      escaped += R"({"error":")";
+      for (char c : message) {
+        if (c == '"' || c == '\\') {
+          escaped.push_back('\\');
+        }
+        if (static_cast<unsigned char>(c) >= 0x20) {
+          escaped.push_back(c);
+        }
+      }
+      escaped += R"("})";
+      return escaped;
+    }
+
+    bool authorize_stereo3d_view(resp_https_t response, req_https_t request) {
+      auto verified_client = get_verified_cert(request);
+      if (!has_client_perm(verified_client, PERM::_allow_view)) {
+        log_permission_denied("Stereo3DControl"sv, "View stream"sv, verified_client, true);
+        response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+        response->close_connection_after_response = true;
+        return false;
+      }
+      return true;
+    }
+  }  // namespace
+
+  void getStereo3DState(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    if (!authorize_stereo3d_view(response, request)) {
+      return;
+    }
+    const std::string body = stereo3d_control::state_to_json(stereo3d_control::snapshot());
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Cache-Control", "no-store");
+    response->write(SimpleWeb::StatusCode::success_ok, body, headers);
+    response->close_connection_after_response = true;
+  }
+
+  void postStereo3DState(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    if (!authorize_stereo3d_view(response, request)) {
+      return;
+    }
+    std::string err;
+    const std::string req_body = request->content.string();
+    const auto updated = stereo3d_control::apply_patch(req_body, &err);
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Cache-Control", "no-store");
+    if (!err.empty()) {
+      response->write(SimpleWeb::StatusCode::client_error_bad_request, json_error_body(err), headers);
+    } else {
+      response->write(SimpleWeb::StatusCode::success_ok, stereo3d_control::state_to_json(updated), headers);
+    }
+    response->close_connection_after_response = true;
+  }
+
+  void setStereo3DStateQuery(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    if (!authorize_stereo3d_view(response, request)) {
+      return;
+    }
+    const auto args = request->parse_query_string();
+    stereo3d_control::query_patch_t patch;
+
+    auto find_q = [&](const char *k) -> std::optional<std::string_view> {
+      const auto it = args.find(k);
+      if (it == args.end()) {
+        return std::nullopt;
+      }
+      return std::string_view(it->second);
+    };
+
+    if (const auto v = find_q("enabled"); v) {
+      if (const auto b = parse_bool_str(*v); b) {
+        patch.has_enabled = true;
+        patch.enabled = *b;
+      }
+    }
+    if (const auto v = find_q("mode"); v) {
+      if (const auto m = parse_stereo_mode_arg(*v); m) {
+        patch.has_mode = true;
+        patch.mode = *m;
+      }
+    }
+    if (const auto v = find_q("output"); v && !v->empty()) {
+      patch.has_output = true;
+      patch.output.assign(*v);
+    }
+    if (const auto v = find_q("separation"); v) {
+      if (const auto f = parse_float_str(*v); f) {
+        patch.has_separation = true;
+        patch.separation = *f;
+      }
+    }
+    if (const auto v = find_q("convergence"); v) {
+      if (const auto f = parse_float_str(*v); f) {
+        patch.has_convergence = true;
+        patch.convergence = *f;
+      }
+    }
+    if (const auto v = find_q("hud_flatten"); v) {
+      if (const auto b = parse_bool_str(*v); b) {
+        patch.has_hud_flatten = true;
+        patch.hud_flatten = *b;
+      }
+    }
+    if (const auto v = find_q("hud_strength"); v) {
+      if (const auto f = parse_float_str(*v); f) {
+        patch.has_hud_strength = true;
+        patch.hud_strength = *f;
+      }
+    }
+    if (const auto v = find_q("depth_invert").value_or(""); !v.empty()) {
+      if (const auto b = parse_bool_str(v); b) {
+        patch.has_depth_invert = true;
+        patch.depth_invert = *b;
+      }
+    } else if (const auto v2 = find_q("invert"); v2) {
+      if (const auto b = parse_bool_str(*v2); b) {
+        patch.has_depth_invert = true;
+        patch.depth_invert = *b;
+      }
+    }
+    if (const auto v = find_q("depth_debug").value_or(""); !v.empty()) {
+      if (const auto b = parse_bool_str(v); b) {
+        patch.has_depth_debug = true;
+        patch.depth_debug = *b;
+      }
+    } else if (const auto v2 = find_q("debug"); v2) {
+      if (const auto b = parse_bool_str(*v2); b) {
+        patch.has_depth_debug = true;
+        patch.depth_debug = *b;
+      }
+    }
+    if (const auto v = find_q("eye_swap").value_or(""); !v.empty()) {
+      if (const auto b = parse_bool_str(v); b) {
+        patch.has_eye_swap = true;
+        patch.eye_swap = *b;
+      }
+    } else if (const auto v2 = find_q("swap"); v2) {
+      if (const auto b = parse_bool_str(*v2); b) {
+        patch.has_eye_swap = true;
+        patch.eye_swap = *b;
+      }
+    }
+    if (const auto v = find_q("depth_fps"); v) {
+      if (const auto f = parse_float_str(*v); f) {
+        patch.has_depth_fps = true;
+        patch.depth_fps = static_cast<int>(*f);
+      }
+    }
+
+    const auto updated = stereo3d_control::apply_query_patch(patch);
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Cache-Control", "no-store");
+    response->write(SimpleWeb::StatusCode::success_ok, stereo3d_control::state_to_json(updated), headers);
     response->close_connection_after_response = true;
   }
 
@@ -7578,6 +7922,9 @@ launch_session->exact_target_hold.reset();
       );
     };
     https_server.resource["^/api/abr/capabilities$"]["GET"] = getAbrCapabilities;
+    https_server.resource["^/stereo3d/v1/state$"]["GET"] = getStereo3DState;
+    https_server.resource["^/stereo3d/v1/state$"]["POST"] = postStereo3DState;
+    https_server.resource["^/stereo3d/v1/set$"]["GET"] = setStereo3DStateQuery;
     https_server.resource["^/pyrowave-bandwidth-probe$"]["GET"] = getPyroWaveBandwidthProbe;
     https_server.resource["^/pyrowave-udp-probe$"]["GET"] = [run_blocking_nvhttp](auto resp, auto req) {
       run_blocking_nvhttp(resp, "pyrowaveprobe", [resp, req = std::move(req)]() mutable {

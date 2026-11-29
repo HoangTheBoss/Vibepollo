@@ -164,6 +164,9 @@ if(${SUNSHINE_ENABLE_VULKAN})
     set(VULKAN_SHADER_SOURCE "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/assets/shaders/vulkan/rgb2yuv.comp")
     set(VULKAN_SHADER_SPV "${VULKAN_SHADER_DIR}/rgb2yuv.spv")
     set(VULKAN_SHADER_DATA "${VULKAN_SHADER_DIR}/rgb2yuv.spv.inc")
+    set(VULKAN_RGBD_SHADER_SOURCE "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/assets/shaders/vulkan/rgb2yuv_rgbd.comp")
+    set(VULKAN_RGBD_SHADER_SPV "${VULKAN_SHADER_DIR}/rgb2yuv_rgbd.spv")
+    set(VULKAN_RGBD_SHADER_DATA "${VULKAN_SHADER_DIR}/rgb2yuv_rgbd.spv.inc")
 
     file(MAKE_DIRECTORY "${VULKAN_SHADER_DIR}")
 
@@ -174,12 +177,24 @@ if(${SUNSHINE_ENABLE_VULKAN})
                 DEPENDS "${VULKAN_SHADER_SOURCE}"
                 COMMENT "Compiling Vulkan shader rgb2yuv.comp (glslc)"
                 VERBATIM)
+        add_custom_command(
+                OUTPUT "${VULKAN_RGBD_SHADER_SPV}"
+                COMMAND ${GLSLC_EXECUTABLE} -O "${VULKAN_RGBD_SHADER_SOURCE}" -o "${VULKAN_RGBD_SHADER_SPV}"
+                DEPENDS "${VULKAN_RGBD_SHADER_SOURCE}"
+                COMMENT "Compiling Vulkan shader rgb2yuv_rgbd.comp (glslc)"
+                VERBATIM)
     else()
         add_custom_command(
                 OUTPUT "${VULKAN_SHADER_SPV}"
                 COMMAND ${GLSLANG_EXECUTABLE} -V -o "${VULKAN_SHADER_SPV}" "${VULKAN_SHADER_SOURCE}"
                 DEPENDS "${VULKAN_SHADER_SOURCE}"
                 COMMENT "Compiling Vulkan shader rgb2yuv.comp (glslangValidator)"
+                VERBATIM)
+        add_custom_command(
+                OUTPUT "${VULKAN_RGBD_SHADER_SPV}"
+                COMMAND ${GLSLANG_EXECUTABLE} -V -o "${VULKAN_RGBD_SHADER_SPV}" "${VULKAN_RGBD_SHADER_SOURCE}"
+                DEPENDS "${VULKAN_RGBD_SHADER_SOURCE}"
+                COMMENT "Compiling Vulkan shader rgb2yuv_rgbd.comp (glslangValidator)"
                 VERBATIM)
     endif()
 
@@ -191,8 +206,16 @@ if(${SUNSHINE_ENABLE_VULKAN})
             COMMENT "Generating C include from rgb2yuv.spv"
             VERBATIM)
 
+    add_custom_command(
+            OUTPUT "${VULKAN_RGBD_SHADER_DATA}"
+            COMMAND ${CMAKE_COMMAND} -DSPV_FILE=${VULKAN_RGBD_SHADER_SPV} -DOUT_FILE=${VULKAN_RGBD_SHADER_DATA}
+                -P "${CMAKE_SOURCE_DIR}/cmake/scripts/binary_to_c.cmake"
+            DEPENDS "${VULKAN_RGBD_SHADER_SPV}"
+            COMMENT "Generating C include from rgb2yuv_rgbd.spv"
+            VERBATIM)
+
     add_custom_target(vulkan_shaders
-            DEPENDS "${VULKAN_SHADER_DATA}"
+            DEPENDS "${VULKAN_SHADER_DATA}" "${VULKAN_RGBD_SHADER_DATA}"
             COMMENT "Vulkan shader compilation")
     set(SUNSHINE_TARGET_DEPENDENCIES ${SUNSHINE_TARGET_DEPENDENCIES} vulkan_shaders)
 endif()

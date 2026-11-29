@@ -193,6 +193,16 @@ namespace rtsp_stream {
 
     std::string client_cert;
 
+    // Host-side AI stereo 3D (RGB+D / SBS) negotiation fields
+    int stereo_depth_mode = 0;
+    std::string stereo_depth_output = "off";
+    int stereo_depth_fps = 30;
+    bool stereo_depth_hud_flatten = true;
+    float stereo_depth_hud_strength = 0.85f;
+    int stereo_depth_render_scale = 2;
+    float stereo_depth_separation = 0.035f;
+    float stereo_depth_convergence = 0.50f;
+
 
     /**
      * @brief Build an isolated copy for the background RTSP startup worker.

@@ -43,6 +43,7 @@
 #include "state_storage.h"
 #include "shutdown_phase.h"
 #include "steam_auto_sync.h"
+#include "stereo3d_control.h"
 #ifdef __linux__
   #include "lutris_auto_sync.h"
 #endif
@@ -1018,6 +1019,7 @@ int main(int argc, char *argv[]) {
 #endif
 
   std::thread configThread {confighttp::start};
+  auto stereo3d_bridge = stereo3d_control::start_bridge(config::video.stereo_depth_bridge_port);
 
   // Produce the capability cache before discovery can advertise the service
   // or GameStream discovery/launch can observe it. The config UI remains

@@ -1,0 +1,222 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D rgb_in;
+layout(set = 0, binding = 1) uniform writeonly image2D y_out;
+layout(set = 0, binding = 2) uniform writeonly image2D uv_out;
+layout(set = 0, binding = 3) uniform sampler2D cursor_in;
+layout(set = 0, binding = 4) uniform sampler2D depth_hud_in;
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D readback_out;
+
+layout(push_constant) uniform PushConstants {
+  vec4 color_vec_y;
+  vec4 color_vec_u;
+  vec4 color_vec_v;
+  vec2 range_y;
+  vec2 range_uv;
+  ivec2 src_offset;
+  ivec2 src_size;
+  ivec2 dst_size;
+  ivec2 cursor_pos;
+  ivec2 cursor_size;  // w=0 means no cursor
+  int y_invert;
+  int stereo_packed;  // bits 0..7 = mode (1..4), bit 8 (256) = write readback_out
+  float separation;
+  float convergence;
+  float hud_plane_depth;
+  float guided_eps;
+} pc;
+
+vec3 blend_cursor_eye(vec3 rgb, ivec2 local_pos) {
+  if (pc.cursor_size.x <= 0) {
+    return rgb;
+  }
+  ivec2 cp = local_pos - pc.cursor_pos;
+  if (cp.x >= 0 && cp.y >= 0 && cp.x < pc.cursor_size.x && cp.y < pc.cursor_size.y) {
+    vec4 c = texture(cursor_in, (vec2(cp) + 0.5) / vec2(pc.cursor_size));
+    rgb = mix(rgb, c.bgr, c.a);
+  }
+  return rgb;
+}
+
+vec2 eye_to_src_uv(vec2 eye_uv) {
+  vec2 tex_size = vec2(textureSize(rgb_in, 0));
+  vec2 uv = (vec2(pc.src_offset) + clamp(eye_uv, 0.0, 1.0) * vec2(pc.src_size)) / tex_size;
+  if (pc.y_invert != 0) {
+    uv.y = 1.0 - uv.y;
+  }
+  return uv;
+}
+
+vec3 sample_eye_rgb(vec2 eye_uv, ivec2 local_pos, vec2 half_dst_step, vec2 src_texel) {
+  vec2 sub = (half_dst_step.x > 2.2 * src_texel.x) ? (0.25 * half_dst_step) : vec2(0.0);
+  vec3 rgb;
+  if (sub.x <= 0.0) {
+    rgb = texture(rgb_in, eye_to_src_uv(eye_uv)).rgb;
+  } else {
+    vec3 c0 = texture(rgb_in, eye_to_src_uv(eye_uv + vec2(-sub.x, -sub.y))).rgb;
+    vec3 c1 = texture(rgb_in, eye_to_src_uv(eye_uv + vec2( sub.x, -sub.y))).rgb;
+    vec3 c2 = texture(rgb_in, eye_to_src_uv(eye_uv + vec2(-sub.x,  sub.y))).rgb;
+    vec3 c3 = texture(rgb_in, eye_to_src_uv(eye_uv + vec2( sub.x,  sub.y))).rgb;
+    rgb = 0.25 * (c0 + c1 + c2 + c3);
+  }
+  return blend_cursor_eye(rgb, local_pos);
+}
+
+float luma_bt601(vec3 rgb) {
+  return dot(vec3(0.299, 0.587, 0.114), rgb);
+}
+
+vec2 eval_guided_depth(vec2 eye_uv, vec2 half_dst_step, vec2 src_texel) {
+  vec2 step_uv = max(half_dst_step, src_texel * 2.0);
+  float mean_I = 0.0;
+  float mean_P = 0.0;
+  float mean_II = 0.0;
+  float mean_IP = 0.0;
+
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      vec2 suv = clamp(eye_uv + vec2(float(dx), float(dy)) * step_uv, 0.0, 1.0);
+      float I = luma_bt601(texture(rgb_in, eye_to_src_uv(suv)).rgb);
+      float P = texture(depth_hud_in, suv).r;
+      mean_I += I;
+      mean_P += P;
+      mean_II += I * I;
+      mean_IP += I * P;
+    }
+  }
+
+  const float inv9 = 1.0 / 9.0;
+  mean_I *= inv9;
+  mean_P *= inv9;
+  mean_II *= inv9;
+  mean_IP *= inv9;
+
+  float I_center = luma_bt601(texture(rgb_in, eye_to_src_uv(eye_uv)).rgb);
+  vec2 dh_center = texture(depth_hud_in, clamp(eye_uv, 0.0, 1.0)).rg;
+  float var_I = max(0.0, mean_II - mean_I * mean_I);
+  float cov_IP = mean_IP - mean_I * mean_P;
+  float a = cov_IP / (var_I + max(pc.guided_eps, 1e-5));
+  float b = mean_P - a * mean_I;
+  float guided = clamp(a * I_center + b, 0.0, 1.0);
+  if ((pc.stereo_packed & 512) != 0) {
+    guided = 1.0 - guided;
+  }
+  float d = mix(guided, pc.hud_plane_depth, clamp(dh_center.g, 0.0, 1.0));
+  return vec2(clamp(d, 0.0, 1.0), clamp(dh_center.g, 0.0, 1.0));
+}
+
+vec2 sbs_warp_uv(vec2 eye_uv, float eye, vec2 half_dst_step, vec2 src_texel) {
+  vec2 center_d = eval_guided_depth(eye_uv, half_dst_step, src_texel);
+  bool inv = (pc.stereo_packed & 512) != 0;
+  float d_max = center_d.x;
+  for (int i = -3; i <= 3; ++i) {
+    vec2 su = vec2(clamp(eye_uv.x + float(i) * half_dst_step.x, 0.0, 1.0), eye_uv.y);
+    float sd = texture(depth_hud_in, su).r;
+    if (inv) {
+      sd = 1.0 - sd;
+    }
+    d_max = max(d_max, sd);
+  }
+  float h_dist = pow(abs(eye_uv.x - 0.5) * 2.0, 1.5);
+  float vignette = 1.0 - smoothstep(0.75, 1.0, h_dist);
+  float shift = pc.separation * (d_max - pc.convergence) * vignette * (1.0 - center_d.y) * eye;
+  return vec2(clamp(eye_uv.x - shift, 0.0, 1.0), eye_uv.y);
+}
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+
+  if ((pc.stereo_packed & 256) != 0) {
+    ivec2 rb_size = imageSize(readback_out);
+    if (pos.x < rb_size.x && pos.y < rb_size.y) {
+      vec2 rb_uv = (vec2(pos) + 0.5) / vec2(rb_size);
+      vec3 rb_rgb = texture(rgb_in, eye_to_src_uv(rb_uv)).rgb;
+      imageStore(readback_out, pos, vec4(rb_rgb, 1.0));
+    }
+  }
+
+  if (pos.x >= pc.dst_size.x || pos.y >= pc.dst_size.y) {
+    return;
+  }
+
+  int mode = pc.stereo_packed & 255;
+  bool eye_swap = (pc.stereo_packed & 1024) != 0;
+  bool depth_debug = (pc.stereo_packed & 2048) != 0;
+  int half_w = max(1, pc.dst_size.x / 2);
+  bool is_right = (pos.x >= half_w);
+  ivec2 local_pos = ivec2(is_right ? (pos.x - half_w) : pos.x, pos.y);
+
+  // Aspect-preserving fit inside each half-frame (800x480 -> 400x240 has zero padding).
+  // Half-SBS (mode 3, e.g. 1920x1080 -> 1920x1080) stores 2x horizontally compressed eyes,
+  // so each half_dst pixel spans 2x horizontally in display aspect space.
+  float x_stretch = (mode == 3) ? 2.0 : 1.0;
+  vec2 half_dst = vec2(float(half_w), float(pc.dst_size.y));
+  vec2 eye_display = vec2(half_dst.x * x_stretch, half_dst.y);
+  float sc = min(eye_display.x / float(pc.src_size.x), eye_display.y / float(pc.src_size.y));
+  vec2 fit_size = vec2(float(pc.src_size.x) * sc / x_stretch, float(pc.src_size.y) * sc);
+  vec2 fit_off = 0.5 * (half_dst - fit_size);
+  vec2 eye_uv = (vec2(local_pos) + 0.5 - fit_off) / fit_size;
+  bool in_bounds = (eye_uv.x >= 0.0 && eye_uv.x <= 1.0 && eye_uv.y >= 0.0 && eye_uv.y <= 1.0);
+
+  vec2 half_dst_step = 1.0 / max(fit_size, vec2(1.0));
+  vec2 src_texel = 1.0 / max(vec2(pc.src_size), vec2(1.0));
+
+  if ((mode == 1 || mode == 2) && is_right) {
+    float d_val = in_bounds ? eval_guided_depth(eye_uv, half_dst_step, src_texel).x : 0.0;
+    float dy = in_bounds ? (dot(pc.color_vec_y.xyz, vec3(d_val)) + pc.color_vec_y.w) : pc.color_vec_y.w;
+    imageStore(y_out, pos, vec4(dy * pc.range_y.x + pc.range_y.y, 0.0, 0.0, 0.0));
+    if ((pos.x & 1) == 0 && (pos.y & 1) == 0) {
+      imageStore(uv_out, pos >> 1, vec4(vec2(pc.color_vec_u.w, pc.color_vec_v.w) * pc.range_uv.x + pc.range_uv.y, 0.0, 0.0));
+    }
+    return;
+  }
+
+  if (!in_bounds) {
+    imageStore(y_out, pos, vec4(pc.color_vec_y.w * pc.range_y.x + pc.range_y.y, 0.0, 0.0, 0.0));
+    if ((pos.x & 1) == 0 && (pos.y & 1) == 0) {
+      imageStore(uv_out, pos >> 1, vec4(vec2(pc.color_vec_u.w, pc.color_vec_v.w) * pc.range_uv.x + pc.range_uv.y, 0.0, 0.0));
+    }
+    return;
+  }
+
+  if ((mode == 3 || mode == 4) && depth_debug) {
+    float d_val = eval_guided_depth(eye_uv, half_dst_step, src_texel).x;
+    float dy = dot(pc.color_vec_y.xyz, vec3(d_val)) + pc.color_vec_y.w;
+    imageStore(y_out, pos, vec4(dy * pc.range_y.x + pc.range_y.y, 0.0, 0.0, 0.0));
+    if ((pos.x & 1) == 0 && (pos.y & 1) == 0) {
+      imageStore(uv_out, pos >> 1, vec4(vec2(pc.color_vec_u.w, pc.color_vec_v.w) * pc.range_uv.x + pc.range_uv.y, 0.0, 0.0));
+    }
+    return;
+  }
+
+  float eye = (is_right != eye_swap) ? 1.0 : -1.0;
+  vec2 sample_uv = (mode == 3 || mode == 4)
+    ? sbs_warp_uv(eye_uv, eye, half_dst_step, src_texel)
+    : eye_uv;
+
+  vec3 rgb = sample_eye_rgb(sample_uv, local_pos, half_dst_step, src_texel);
+  float y = dot(pc.color_vec_y.xyz, rgb) + pc.color_vec_y.w;
+  imageStore(y_out, pos, vec4(y * pc.range_y.x + pc.range_y.y, 0.0, 0.0, 0.0));
+
+  if ((pos.x & 1) == 0 && (pos.y & 1) == 0) {
+    vec2 uv_r  = eye_uv + vec2(half_dst_step.x, 0.0);
+    vec2 uv_b  = eye_uv + vec2(0.0, half_dst_step.y);
+    vec2 uv_br = eye_uv + half_dst_step;
+    if (mode == 3 || mode == 4) {
+      uv_r  = sbs_warp_uv(uv_r,  eye, half_dst_step, src_texel);
+      uv_b  = sbs_warp_uv(uv_b,  eye, half_dst_step, src_texel);
+      uv_br = sbs_warp_uv(uv_br, eye, half_dst_step, src_texel);
+    }
+    vec3 rgb_r  = sample_eye_rgb(uv_r,  local_pos + ivec2(1, 0), half_dst_step, src_texel);
+    vec3 rgb_b  = sample_eye_rgb(uv_b,  local_pos + ivec2(0, 1), half_dst_step, src_texel);
+    vec3 rgb_br = sample_eye_rgb(uv_br, local_pos + ivec2(1, 1), half_dst_step, src_texel);
+    vec3 avg = 0.25 * (rgb + rgb_r + rgb_b + rgb_br);
+
+    float cb = dot(pc.color_vec_u.xyz, avg) + pc.color_vec_u.w;
+    float cr = dot(pc.color_vec_v.xyz, avg) + pc.color_vec_v.w;
+    imageStore(uv_out, pos >> 1, vec4(cb * pc.range_uv.x + pc.range_uv.y,
+                                      cr * pc.range_uv.x + pc.range_uv.y, 0.0, 0.0));
+  }
+}

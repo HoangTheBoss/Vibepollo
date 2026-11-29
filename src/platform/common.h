@@ -608,10 +608,25 @@ namespace platf {
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;  ///< Replaces the image's host processing timestamp when set.
   };
 
+  struct stereo_depth_config_t {
+    int mode = 0;  ///< 0=off, 1=rgbd_half, 2=rgbd_full, 3=sbs_half, 4=sbs_full, 5=native_half
+    int depth_fps = 30;
+    bool hud_flatten = true;
+    float hud_strength = 0.85f;
+    float separation = 0.035f;
+    float convergence = 0.50f;
+    bool depth_invert = false;
+    bool depth_debug = false;
+    bool eye_swap = false;
+    std::string model_dir;
+  };
+
   struct encode_device_t {
     virtual ~encode_device_t() = default;
 
     virtual int convert(platf::img_t &img) = 0;
+
+    virtual void configure_stereo_depth(const stereo_depth_config_t &) {}
 
     converted_frame_t converted_frame;  ///< What the last convert() read; each call resets it.
 

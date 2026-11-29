@@ -24,6 +24,10 @@
 #include "src/utility.h"
 #include "src/video_colorspace.h"
 
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  #include <stereo3d/stereo_depth.hpp>
+#endif
+
 #define SUNSHINE_STRINGIFY_HELPER(x) #x
 #define SUNSHINE_STRINGIFY(x) SUNSHINE_STRINGIFY_HELPER(x)
 #define gl_drain_errors_helper(x) gl::drain_errors(x)
@@ -107,6 +111,18 @@ namespace gl {
      * Copies a part of the framebuffer to texture
      */
     void copy(int id, int texture, int offset_x, int offset_y, int width, int height);
+  };
+
+  class pbo_t: public util::buffer_t<GLuint> {
+    using util::buffer_t<GLuint>::buffer_t;
+
+  public:
+    pbo_t(pbo_t &&) = default;
+    pbo_t &operator=(pbo_t &&) = default;
+
+    ~pbo_t();
+
+    static pbo_t make(std::size_t count);
   };
 
   class shader_t {
@@ -350,11 +366,11 @@ namespace egl {
 
   class sws_t {
   public:
-    static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex);
-    static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format);
+    static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex, const platf::stereo_depth_config_t &stereo_cfg = {});
+    static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format, const platf::stereo_depth_config_t &stereo_cfg = {});
 
     // Convert the loaded image into the first two framebuffers
-    int convert(gl::frame_buf_t &fb);
+    int convert(gl::frame_buf_t &fb, bool capture_depth = true);
 
     // Make an area of the image black
     int blank(gl::frame_buf_t &fb, int offsetX, int offsetY, int width, int height);
@@ -391,6 +407,25 @@ namespace egl {
     // Store latest cursor for load_vram
     std::uint64_t serial;
     std::uint64_t output_lut_serial;
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    platf::stereo_depth_config_t stereo_cfg {};
+    bool stereo_enabled = false;
+    gl::tex_t depth_tex;
+    gl::tex_t downscale_tex;
+    gl::frame_buf_t downscale_fb;
+    gl::pbo_t readback_pbo;
+    int rb_w = 0;
+    int rb_h = 0;
+    int pbo_write_idx = 0;
+    int pbo_pending_idx = -1;
+    bool depth_engine_init_attempted = false;
+    std::unique_ptr<stereo3d::AsyncDepthEngine> depth_engine;
+    stereo3d::DepthHudFrame latest_rg8 {};
+    int uploaded_depth_w = 0;
+    int uploaded_depth_h = 0;
+    std::uint64_t stereo_live_gen = 0;
+#endif
   };
 
   bool fail();

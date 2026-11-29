@@ -1847,6 +1847,12 @@ namespace proc {
     _env["SUNSHINE_CLIENT_GCMAP"] = std::to_string(launch_session->gcmap);
     _env["SUNSHINE_CLIENT_HOST_AUDIO"] = launch_session->host_audio ? "true" : "false";
     _env["SUNSHINE_CLIENT_ENABLE_SOPS"] = launch_session->enable_sops ? "true" : "false";
+    _env["SUNSHINE_STEREO3D_MODE"] = std::to_string(launch_session->stereo_depth_mode);
+    _env["SUNSHINE_STEREO3D_OUTPUT"] = launch_session->stereo_depth_output.empty() ? "off" : launch_session->stereo_depth_output;
+    _env["SUNSHINE_STEREO3D_SEPARATION"] = std::to_string(launch_session->stereo_depth_separation);
+    _env["SUNSHINE_STEREO3D_CONVERGENCE"] = std::to_string(launch_session->stereo_depth_convergence);
+    _env["SUNSHINE_STEREO3D_HUD_FLATTEN"] = launch_session->stereo_depth_hud_flatten ? "1" : "0";
+    _env["SUNSHINE_STEREO3D_BRIDGE_PORT"] = std::to_string(config::video.stereo_depth_bridge_port);
 
     _env["APOLLO_APP_ID"] = _app.id;
     _env["APOLLO_APP_NAME"] = _app.name;

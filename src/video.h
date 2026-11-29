@@ -97,6 +97,15 @@ namespace video {
     // is PyroWave, which pins and reads each capture image's own texture and
     // keyed mutex, so the capture must give every image a stable copy.
     bool shared_capture_pyrowave = false;
+
+    // Host-side AI stereo depth (RGB+D / SBS / native passthrough) session settings
+    int stereo_depth_mode = 0;  // 0=off, 1=rgbd_half, 2=rgbd_full, 3=sbs_half, 4=sbs_full, 5=native_half
+    std::string stereo_depth_output = "off";
+    int stereo_depth_fps = 30;
+    bool stereo_depth_hud_flatten = true;
+    float stereo_depth_hud_strength = 0.85f;
+    float stereo_depth_separation = 0.035f;
+    float stereo_depth_convergence = 0.50f;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

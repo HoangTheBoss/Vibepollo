@@ -63,6 +63,7 @@ extern "C" {
 #include "remote_display_topology.h"
 #include "rtsp.h"
 #include "rtsp_pending_policy.h"
+#include "stereo3d_control.h"
 #include "send_result_observation.h"
 #include "session_history.h"
 #include "steam_controller_protocol.h"
@@ -4190,6 +4191,9 @@ namespace stream {
 
       session.display_power_guard.reset();
       BOOST_LOG(info) << "Session ended"sv;
+      if (last_rtsp_session) {
+        stereo3d_control::end_session();
+      }
 
       // Record session end in persistent history (fires exactly once, after join)
       session_history::end_session(session.history_uuid);

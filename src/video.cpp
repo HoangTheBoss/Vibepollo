@@ -49,12 +49,17 @@ extern "C" {
 #include "platform/common.h"
 #include "process.h"
 #include "pyrowave_host.h"
+#include "stereo3d_control.h"
 #include "sync.h"
 #include "video.h"
 #include "video_framerate_policy.h"
 #include "video_encoder_probe_policy.h"
 #include "video_policy.h"
 #include "webrtc_stream.h"
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  #include <stereo3d/stereo_depth.hpp>
+#endif
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
   #include "platform/linux/cuda.h"
@@ -974,8 +979,24 @@ namespace video {
   util::Either<avcodec_buffer_t, int> vulkan_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
 #endif
 
+  platf::stereo_depth_config_t make_stereo_depth_config(const config_t &config) {
+    platf::stereo_depth_config_t cfg;
+    cfg.mode = config.stereo_depth_mode;
+    cfg.depth_fps = config.stereo_depth_fps;
+    cfg.hud_flatten = config.stereo_depth_hud_flatten;
+    cfg.hud_strength = config.stereo_depth_hud_strength;
+    cfg.separation = config.stereo_depth_separation;
+    cfg.convergence = config.stereo_depth_convergence;
+    cfg.model_dir = config::video.stereo_depth_model_dir;
+    return cfg;
+  }
+
   class avcodec_software_encode_device_t: public platf::avcodec_encode_device_t {
   public:
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) override {
+      stereo_cfg = cfg;
+    }
+
     int convert(platf::img_t &img) override {
       // If we need to add aspect ratio padding, we need to scale into an intermediate output buffer
       bool requires_padding = (sw_frame->width != sws_output_frame->width || sw_frame->height != sws_output_frame->height);
@@ -983,6 +1004,61 @@ namespace video {
       // Setup the input frame using the caller's img_t
       sws_input_frame->data[0] = img.data;
       sws_input_frame->linesize[0] = img.row_pitch;
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo_cfg.mode >= 1 && stereo_cfg.mode <= 4 && img.data) {
+        const auto ctrl_gen = stereo3d_control::generation();
+        if (ctrl_gen != stereo_live_gen) {
+          const auto st = stereo3d_control::snapshot();
+          if (st.stream_active) {
+            stereo_cfg.separation = st.separation;
+            stereo_cfg.convergence = st.convergence;
+            stereo_cfg.hud_flatten = st.hud_flatten;
+            stereo_cfg.hud_strength = st.hud_strength;
+            stereo_cfg.depth_invert = st.depth_invert;
+            stereo_cfg.depth_debug = st.depth_debug;
+            stereo_cfg.eye_swap = st.eye_swap;
+            if (stereo_engine) {
+              stereo_engine->update_hud_settings(st.hud_flatten, st.hud_strength);
+            }
+          }
+          stereo_live_gen = ctrl_gen;
+        }
+        if (!stereo_init_attempted) {
+          stereo_init_attempted = true;
+          stereo3d::EngineConfig ecfg;
+          ecfg.model_dir = stereo_cfg.model_dir;
+          ecfg.depth_fps = stereo_cfg.depth_fps;
+          ecfg.hud_flatten = stereo_cfg.hud_flatten;
+          ecfg.hud_strength = stereo_cfg.hud_strength;
+          auto engine = std::make_unique<stereo3d::AsyncDepthEngine>();
+          std::string status;
+          if (engine->init(ecfg, status)) {
+            BOOST_LOG(info) << "Stereo3D: software depth engine ready: "sv << status;
+            stereo_engine = std::move(engine);
+          } else {
+            BOOST_LOG(error) << "Stereo3D: depth engine failed: "sv << status << "; using flat depth"sv;
+          }
+        }
+        if (stereo_engine) {
+          if (stereo_engine->wants_input_frame()) {
+            stereo_engine->submit_frame(img.data, img.width, img.height, img.row_pitch, true);
+          }
+          stereo_engine->fetch_latest_rg8(stereo_latest);
+        }
+        const int dw = sws_input_frame->width;
+        const int dh = sws_input_frame->height;
+        stereo_composed.resize(static_cast<std::size_t>(dw) * dh * 4);
+        stereo3d::compose_stereo_bgra(
+          img.data, img.width, img.height, img.row_pitch, &stereo_latest,
+          static_cast<stereo3d::StereoMode>(stereo_cfg.mode),
+          stereo_cfg.separation, stereo_cfg.convergence, stereo_cfg.convergence,
+          stereo_composed.data(), dw, dh, dw * 4
+        );
+        sws_input_frame->data[0] = stereo_composed.data();
+        sws_input_frame->linesize[0] = dw * 4;
+      }
+#endif
 
       // Perform color conversion and scaling to the final size
       auto status = sws_scale_frame(sws.get(), requires_padding ? sws_output_frame.get() : sw_frame.get(), sws_input_frame.get());
@@ -1056,6 +1132,11 @@ namespace video {
     }
 
     int init(int in_width, int in_height, AVFrame *frame, AVPixelFormat format, bool hardware) {
+      // Stereo packing composes into a frame-sized buffer first, so scaling is 1:1.
+      if (stereo_cfg.mode >= 1 && stereo_cfg.mode <= 4) {
+        in_width = frame->width;
+        in_height = frame->height;
+      }
       // If the device used is hardware, yet the image resides on main memory
       if (hardware) {
         sw_frame.reset(av_frame_alloc());
@@ -1074,9 +1155,15 @@ namespace video {
       auto out_height = frame->height;
 
       // Ensure aspect ratio is maintained
-      auto scalar = std::fminf((float) out_width / in_width, (float) out_height / in_height);
-      out_width = in_width * scalar;
-      out_height = in_height * scalar;
+      if (stereo_cfg.mode == 5) {
+        auto scalar = std::fminf((float) out_width / 2.0f / in_width, (float) out_height / in_height);
+        out_width = std::clamp((static_cast<int>(in_width * scalar * 2.0f) + 1) & ~1, 2, frame->width);
+        out_height = std::clamp((static_cast<int>(in_height * scalar) + 1) & ~1, 2, frame->height);
+      } else {
+        auto scalar = std::fminf((float) out_width / in_width, (float) out_height / in_height);
+        out_width = in_width * scalar;
+        out_height = in_height * scalar;
+      }
 
       sws_input_frame.reset(av_frame_alloc());
       sws_input_frame->width = in_width;
@@ -1136,6 +1223,15 @@ namespace video {
     // Offset of input image to output frame in pixels
     int offsetW;
     int offsetH;
+
+    platf::stereo_depth_config_t stereo_cfg {};
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    bool stereo_init_attempted = false;
+    std::unique_ptr<stereo3d::AsyncDepthEngine> stereo_engine;
+    stereo3d::DepthHudFrame stereo_latest {};
+    std::vector<std::uint8_t> stereo_composed;
+    std::uint64_t stereo_live_gen = 0;
+#endif
   };
 
   enum flag_e : uint32_t {
@@ -4497,6 +4593,7 @@ namespace video {
 
     if (!encode_device->data) {
       auto software_encode_device = std::make_unique<avcodec_software_encode_device_t>();
+      software_encode_device->configure_stereo_depth(make_stereo_depth_config(config));
 
       if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware)) {
         return nullptr;
@@ -5909,6 +6006,7 @@ namespace video {
 #endif
       result->colorspace = colorspace;
       result->rtx_hdr_active = config.rtx_hdr_active;
+      result->configure_stereo_depth(make_stereo_depth_config(config));
 
       // Resolve the stream's HDR metadata once, here, so every consumer (control-channel
       // HDR mode message, mastering-display SEI) reports the same values. Never query the
@@ -6408,10 +6506,13 @@ namespace video {
     hdr_info = std::make_unique<hdr_info_raw_t>(false);
     if (colorspace_is_hdr(colorspace)) {
       SS_HDR_METADATA metadata {};
+#ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       if (config.rtx_hdr_active) {
         metadata = synthesize_rtx_hdr_metadata(config.rtx_hdr_peak_nits);
         hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
-      } else if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
+      } else
+#endif
+      if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
         hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
       } else {
         BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";

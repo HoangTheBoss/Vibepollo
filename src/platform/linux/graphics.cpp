@@ -13,6 +13,7 @@
 #include "dmabuf_egl.h"
 #include "src/file_handler.h"
 #include "src/logging.h"
+#include "src/stereo3d_control.h"
 #include "src/video.h"
 #if !defined(__FreeBSD__)
   #include "scoped_capability.h"
@@ -142,6 +143,18 @@ namespace gl {
     ctx.GenFramebuffers(frame_buf.size(), frame_buf.begin());
 
     return frame_buf;
+  }
+
+  pbo_t::~pbo_t() {
+    if (begin()) {
+      ctx.DeleteBuffers(size(), begin());
+    }
+  }
+
+  pbo_t pbo_t::make(std::size_t count) {
+    pbo_t pbo {count};
+    ctx.GenBuffers(pbo.size(), pbo.begin());
+    return pbo;
   }
 
   void frame_buf_t::copy(int id, int texture, int offset_x, int offset_y, int width, int height) {
@@ -1051,14 +1064,27 @@ namespace egl {
     output_lut_serial = serial;
   }
 
-  std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex) {
+  std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex, const platf::stereo_depth_config_t &stereo_cfg) {
     sws_t sws;
 
     sws.serial = std::numeric_limits<std::uint64_t>::max();
 
-    // Ensure aspect ratio is maintained
-    auto scalar = std::fminf(out_width / (float) in_width, out_height / (float) in_height);
-    auto out_width_f = in_width * scalar;
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    const bool stereo = stereo_cfg.mode >= 1 && stereo_cfg.mode <= 4;
+    const bool native_half = stereo_cfg.mode == 5;
+    // Half-SBS (mode 3) uses anamorphic 2x horizontally compressed eyes; full-width
+    // AI stereo modes (1, 2, 4) and NativeHalf passthrough (5, 5:3 -> 10:3 stream)
+    // apply 2x output width multiplier to fill the packed 800x240 stream.
+    const float stereo_w_mult = ((stereo && stereo_cfg.mode != 3) || native_half) ? 2.0f : 1.0f;
+#else
+    const bool stereo = false;
+    (void) stereo_cfg;
+    const float stereo_w_mult = 1.0f;
+#endif
+
+    // Ensure aspect ratio is maintained (per half-frame when packing stereo)
+    auto scalar = std::fminf(out_width / stereo_w_mult / (float) in_width, out_height / (float) in_height);
+    auto out_width_f = in_width * scalar * stereo_w_mult;
     auto out_height_f = in_height * scalar;
 
     // result is always positive
@@ -1078,9 +1104,9 @@ namespace egl {
 
     {
       const char *sources[] {
-        SUNSHINE_SHADERS_DIR "/ConvertUV.frag",
+        stereo ? SUNSHINE_SHADERS_DIR "/ConvertUV_Stereo.frag" : SUNSHINE_SHADERS_DIR "/ConvertUV.frag",
         SUNSHINE_SHADERS_DIR "/ConvertUV.vert",
-        SUNSHINE_SHADERS_DIR "/ConvertY.frag",
+        stereo ? SUNSHINE_SHADERS_DIR "/ConvertY_Stereo.frag" : SUNSHINE_SHADERS_DIR "/ConvertY.frag",
         SUNSHINE_SHADERS_DIR "/Scene.vert",
         SUNSHINE_SHADERS_DIR "/Scene.frag",
       };
@@ -1127,7 +1153,7 @@ namespace egl {
       // Cursor - shader
       sws.program[2] = std::move(program.left());
 
-      program = gl::program_t::link(compiled_sources[1].left(), compiled_sources[0].left());
+      program = gl::program_t::link(stereo ? compiled_sources[3].left() : compiled_sources[1].left(), compiled_sources[0].left());
       if (program.has_right()) {
         BOOST_LOG(error) << "GL linker: "sv << program.right();
         return std::nullopt;
@@ -1146,14 +1172,16 @@ namespace egl {
       sws.program[0] = std::move(program.left());
     }
 
-    auto loc_width_i = gl::ctx.GetUniformLocation(sws.program[1].handle(), "width_i");
-    if (loc_width_i < 0) {
-      BOOST_LOG(error) << "Couldn't find uniform [width_i]"sv;
-      return std::nullopt;
-    }
+    if (!stereo) {
+      auto loc_width_i = gl::ctx.GetUniformLocation(sws.program[1].handle(), "width_i");
+      if (loc_width_i < 0) {
+        BOOST_LOG(error) << "Couldn't find uniform [width_i]"sv;
+        return std::nullopt;
+      }
 
-    gl::ctx.UseProgram(sws.program[1].handle());
-    gl::ctx.Uniform1fv(loc_width_i, 1, &width_i);
+      gl::ctx.UseProgram(sws.program[1].handle());
+      gl::ctx.Uniform1fv(loc_width_i, 1, &width_i);
+    }
 
     auto color_p = video::color_vectors_from_colorspace({video::colorspace_e::rec601, false, 8}, true);
     std::pair<const char *, std::string_view> members[] {
@@ -1196,6 +1224,54 @@ namespace egl {
       gl::ctx.Uniform1i(lut_location, 1);
     }
 
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    if (stereo) {
+      sws.stereo_cfg = stereo_cfg;
+      sws.stereo_enabled = true;
+
+      for (auto index = 0; index < 2; ++index) {
+        gl::ctx.UseProgram(sws.program[index].handle());
+        const auto depth_location = gl::ctx.GetUniformLocation(sws.program[index].handle(), "depth_hud_tex");
+        if (depth_location >= 0) {
+          gl::ctx.Uniform1i(depth_location, 2);
+        }
+      }
+
+      sws.depth_tex = gl::tex_t::make(1);
+      gl::ctx.ActiveTexture(GL_TEXTURE2);
+      gl::ctx.BindTexture(GL_TEXTURE_2D, sws.depth_tex[0]);
+      const std::uint8_t neutral[2] {128, 0};
+      gl::ctx.TexImage2D(GL_TEXTURE_2D, 0, GL_RG8, 1, 1, 0, GL_RG, GL_UNSIGNED_BYTE, neutral);
+      gl::ctx.ActiveTexture(GL_TEXTURE0);
+      sws.uploaded_depth_w = 1;
+      sws.uploaded_depth_h = 1;
+
+      const float rb_scale = std::min(1.0f, 256.0f / (float) std::max(in_width, in_height));
+      sws.rb_w = std::max(16, (int) std::lround(in_width * rb_scale));
+      sws.rb_h = std::max(16, (int) std::lround(in_height * rb_scale));
+      sws.downscale_tex = gl::tex_t::make(1);
+      gl::ctx.BindTexture(GL_TEXTURE_2D, sws.downscale_tex[0]);
+      gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, sws.rb_w, sws.rb_h);
+      sws.downscale_fb = gl::frame_buf_t::make(1);
+      sws.downscale_fb.bind(std::begin(sws.downscale_tex), std::end(sws.downscale_tex));
+      {
+        gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, sws.downscale_fb[0]);
+        GLenum att = GL_COLOR_ATTACHMENT0;
+        gl::ctx.DrawBuffers(1, &att);
+      }
+      gl::ctx.PixelStorei(GL_PACK_ALIGNMENT, 1);
+      sws.readback_pbo = gl::pbo_t::make(2);
+      for (auto pbo : sws.readback_pbo) {
+        gl::ctx.BindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+        gl::ctx.BufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr) sws.rb_w * sws.rb_h * 4, nullptr, GL_STREAM_READ);
+      }
+      gl::ctx.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+      gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, 0);
+      BOOST_LOG(info) << "Stereo3D: EGL conversion enabled mode=" << sws.stereo_cfg.mode
+                      << " readback=" << sws.rb_w << 'x' << sws.rb_h << " active_out=" << sws.out_width << 'x' << sws.out_height;
+    }
+#endif
+
     sws.cursor_framebuffer = gl::frame_buf_t::make(1);
     sws.cursor_framebuffer.bind(&sws.tex[0], &sws.tex[1]);
     sws.copy_framebuffer = gl::frame_buf_t::make(1);
@@ -1221,10 +1297,10 @@ namespace egl {
     f();
     auto fg = util::fail_guard(f);
 
-    return convert(fb);
+    return convert(fb, false);
   }
 
-  std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format) {
+  std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format, const platf::stereo_depth_config_t &stereo_cfg) {
     GLint gl_format;
 
     // Decide the bit depth format of the backing texture based the target frame format
@@ -1255,7 +1331,7 @@ namespace egl {
     gl::ctx.BindTexture(GL_TEXTURE_2D, tex[0]);
     gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, gl_format, in_width, in_height);
 
-    return make(in_width, in_height, out_width, out_height, std::move(tex));
+    return make(in_width, in_height, out_width, out_height, std::move(tex), stereo_cfg);
   }
 
   void sws_t::load_ram(platf::img_t &img) {
@@ -1323,9 +1399,100 @@ namespace egl {
     }
   }
 
-  int sws_t::convert(gl::frame_buf_t &fb) {
+  int sws_t::convert(gl::frame_buf_t &fb, bool capture_depth) {
     gl::ctx.ActiveTexture(GL_TEXTURE0);
     gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    if (stereo_enabled) {
+      const auto ctrl_gen = stereo3d_control::generation();
+      if (ctrl_gen != stereo_live_gen) {
+        const auto st = stereo3d_control::snapshot();
+        if (st.stream_active) {
+          stereo_cfg.separation = st.separation;
+          stereo_cfg.convergence = st.convergence;
+          stereo_cfg.hud_flatten = st.hud_flatten;
+          stereo_cfg.hud_strength = st.hud_strength;
+          stereo_cfg.depth_invert = st.depth_invert;
+          stereo_cfg.depth_debug = st.depth_debug;
+          stereo_cfg.eye_swap = st.eye_swap;
+          if (depth_engine) {
+            depth_engine->update_hud_settings(st.hud_flatten, st.hud_strength);
+          }
+        }
+        stereo_live_gen = ctrl_gen;
+      }
+    }
+    if (stereo_enabled && capture_depth) {
+      if (!depth_engine_init_attempted) {
+        depth_engine_init_attempted = true;
+        stereo3d::EngineConfig ecfg;
+        ecfg.model_dir = stereo_cfg.model_dir;
+        ecfg.depth_fps = stereo_cfg.depth_fps;
+        ecfg.hud_flatten = stereo_cfg.hud_flatten;
+        ecfg.hud_strength = stereo_cfg.hud_strength;
+        auto engine = std::make_unique<stereo3d::AsyncDepthEngine>();
+        std::string status;
+        if (engine->init(ecfg, status)) {
+          BOOST_LOG(info) << "Stereo3D: depth engine ready: "sv << status;
+          depth_engine = std::move(engine);
+        } else {
+          BOOST_LOG(error) << "Stereo3D: depth engine failed: "sv << status << "; using flat depth"sv;
+        }
+      }
+
+      if (depth_engine) {
+        // Drain the readback issued on a previous frame (GPU has had a full frame to finish it).
+        if (pbo_pending_idx >= 0) {
+          gl::ctx.BindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo[pbo_pending_idx]);
+          auto *mapped = gl::ctx.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr) rb_w * rb_h * 4, GL_MAP_READ_BIT);
+          if (mapped) {
+            depth_engine->submit_frame(static_cast<const std::uint8_t *>(mapped), rb_w, rb_h, rb_w * 4, false);
+            gl::ctx.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+          }
+          gl::ctx.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+          pbo_pending_idx = -1;
+        }
+
+        if (pbo_pending_idx < 0 && depth_engine->wants_input_frame()) {
+          gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, downscale_fb[0]);
+          GLenum att = GL_COLOR_ATTACHMENT0;
+          gl::ctx.DrawBuffers(1, &att);
+          gl::ctx.Viewport(0, 0, rb_w, rb_h);
+          gl::ctx.UseProgram(program[2].handle());
+          gl::ctx.DrawArrays(GL_TRIANGLES, 0, 3);
+          gl::ctx.BindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo[pbo_write_idx]);
+          gl::ctx.ReadBuffer(GL_COLOR_ATTACHMENT0);
+          gl::ctx.ReadPixels(0, 0, rb_w, rb_h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+          gl::ctx.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+          pbo_pending_idx = pbo_write_idx;
+          pbo_write_idx ^= 1;
+        }
+
+        if (depth_engine->fetch_latest_rg8(latest_rg8) && latest_rg8.width > 0 && latest_rg8.height > 0) {
+          gl::ctx.ActiveTexture(GL_TEXTURE2);
+          gl::ctx.BindTexture(GL_TEXTURE_2D, depth_tex[0]);
+          if (latest_rg8.width != uploaded_depth_w || latest_rg8.height != uploaded_depth_h) {
+            gl::ctx.TexImage2D(GL_TEXTURE_2D, 0, GL_RG8, latest_rg8.width, latest_rg8.height, 0, GL_RG, GL_UNSIGNED_BYTE, latest_rg8.rg8.data());
+            uploaded_depth_w = latest_rg8.width;
+            uploaded_depth_h = latest_rg8.height;
+          } else {
+            gl::ctx.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, latest_rg8.width, latest_rg8.height, GL_RG, GL_UNSIGNED_BYTE, latest_rg8.rg8.data());
+          }
+          gl::ctx.ActiveTexture(GL_TEXTURE0);
+        }
+      }
+    }
+
+    if (stereo_enabled) {
+      gl::ctx.ActiveTexture(GL_TEXTURE2);
+      gl::ctx.BindTexture(GL_TEXTURE_2D, depth_tex[0]);
+      gl::ctx.ActiveTexture(GL_TEXTURE0);
+      gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
+    }
+#else
+    (void) capture_depth;
+#endif
 
     GLenum attachments[] {
       GL_COLOR_ATTACHMENT0,
@@ -1345,6 +1512,19 @@ namespace egl {
 #endif
 
       gl::ctx.UseProgram(program[x].handle());
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo_enabled) {
+        const auto handle = program[x].handle();
+        const int packed_mode = (stereo_cfg.mode & 0xFF) |
+                                (stereo_cfg.depth_invert ? 512 : 0) |
+                                (stereo_cfg.eye_swap ? 1024 : 0) |
+                                (stereo_cfg.depth_debug ? 2048 : 0);
+        gl::ctx.Uniform1i(gl::ctx.GetUniformLocation(handle, "stereo_mode"), packed_mode);
+        gl::ctx.Uniform4f(gl::ctx.GetUniformLocation(handle, "stereo_params"), stereo_cfg.separation, stereo_cfg.convergence, stereo_cfg.convergence, 0.01f);
+        gl::ctx.Uniform2f(gl::ctx.GetUniformLocation(handle, "src_texel"), 1.0f / in_width, 1.0f / in_height);
+        gl::ctx.Uniform2f(gl::ctx.GetUniformLocation(handle, "half_dst_step"), 2.0f / out_width, 1.0f / out_height);
+      }
+#endif
       gl::ctx.Viewport(offsetX / (x + 1), offsetY / (x + 1), out_width / (x + 1), out_height / (x + 1));
       gl::ctx.DrawArrays(GL_TRIANGLES, 0, 3);
     }

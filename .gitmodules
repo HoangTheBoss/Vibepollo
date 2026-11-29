@@ -96,3 +96,6 @@
 	path = third-party/libvirtualgamepad
 	url = https://github.com/Nonary/libvirtualgamepad.git
 	branch = main
+[submodule "third-party/libstereo3d-depth"]
+	path = third-party/libstereo3d-depth
+	url = https://github.com/HoangTheBoss/libstereo3d-depth.git

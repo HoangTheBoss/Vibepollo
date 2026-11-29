@@ -73,6 +73,7 @@
 #include "platform/common.h"
 #include "rtsp.h"
 #include "session_history.h"
+#include "stereo3d_control.h"
 #include "stream.h"
 #include "host_stats.h"
 #include "video.h"
@@ -2226,6 +2227,50 @@ namespace confighttp {
     }
   }
 #endif
+
+  /**
+   * @brief Read live stereo 3D state and connected shader hooks for the Web UI.
+   * @api_examples{/api/stereo3d/state| GET| null}
+   */
+  void getStereo3DState(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    print_req(request);
+    try {
+      const auto json_str = stereo3d_control::state_to_json(stereo3d_control::snapshot());
+      send_response(response, nlohmann::json::parse(json_str), "no-store");
+    } catch (std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+
+  /**
+   * @brief Update live stereo 3D parameters and broadcast to connected hooks.
+   * @api_examples{/api/stereo3d/state| POST| {"separation":0.04,"convergence":0.55}}
+   */
+  void postStereo3DState(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+    print_req(request);
+    try {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      std::string err;
+      const auto st = stereo3d_control::apply_patch(ss.str(), &err);
+      if (!err.empty()) {
+        bad_request(response, request, err);
+        return;
+      }
+      send_response(response, nlohmann::json::parse(stereo3d_control::state_to_json(st)), "no-store");
+    } catch (std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
 
   /**
    * @brief Preview the configured artwork that Moonlight can receive.
@@ -6474,6 +6519,8 @@ namespace confighttp {
 #if defined(_WIN32) || defined(__linux__)
     register_api_route("^/api/apps/rtx_hdr/live$", "POST", updateAppRtxHdrLive);
 #endif
+    register_api_route("^/api/stereo3d/state$", "GET", getStereo3DState);
+    register_api_route("^/api/stereo3d/state$", "POST", postStereo3DState);
     register_api_route("^/api/logs$", "GET", getLogs);
     register_api_route("^/api/config$", "GET", getConfig);
     register_api_route("^/api/config$", "POST", saveConfig);

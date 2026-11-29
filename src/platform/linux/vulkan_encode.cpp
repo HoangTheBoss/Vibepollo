@@ -3,11 +3,14 @@
  * @brief Vulkan-native encoder: DMA-BUF -> Vulkan compute (RGB->YUV) -> Vulkan Video encode.
  *        Direct Vulkan import, GPU snapshot, then a synchronized linear CPU upload.
  */
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <drm_fourcc.h>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,16 +36,28 @@ extern "C" {
 #endif
 #include "src/config.h"
 #include "src/logging.h"
+#include "src/stereo3d_control.h"
 #include "src/utility.h"
 #include "src/video_colorspace.h"
 #include "vulkan_encode.h"
 #include "vulkan_encode_policy.h"
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  #include <stereo3d/stereo_depth.hpp>
+#endif
 
 // SPIR-V data generated at build time
 static const std::vector<uint32_t> rgb2yuv_comp_spv_data
 #include "shaders/rgb2yuv.spv.inc"
   ;
 static const size_t rgb2yuv_comp_spv_size = rgb2yuv_comp_spv_data.size() * sizeof(uint32_t);
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+static const std::vector<uint32_t> rgb2yuv_rgbd_comp_spv_data
+#include "shaders/rgb2yuv_rgbd.spv.inc"
+  ;
+static const size_t rgb2yuv_rgbd_comp_spv_size = rgb2yuv_rgbd_comp_spv_data.size() * sizeof(uint32_t);
+#endif
 
 using namespace std::literals;
 
@@ -178,6 +193,26 @@ namespace vk {
     int32_t y_invert;
   };
 
+  struct StereoPushConstants {
+    std::array<float, 4> color_vec_y;
+    std::array<float, 4> color_vec_u;
+    std::array<float, 4> color_vec_v;
+    std::array<float, 2> range_y;
+    std::array<float, 2> range_uv;
+    std::array<int32_t, 2> src_offset;
+    std::array<int32_t, 2> src_size;
+    std::array<int32_t, 2> dst_size;
+    std::array<int32_t, 2> cursor_pos;
+    std::array<int32_t, 2> cursor_size;
+    int32_t y_invert;
+    int32_t stereo_packed;
+    float separation;
+    float convergence;
+    float hud_plane_depth;
+    float guided_eps;
+  };
+  static_assert(sizeof(StereoPushConstants) == 128);
+
 // Helper to check VkResult
 #define VK_CHECK(expr) \
   do { \
@@ -229,6 +264,10 @@ namespace vk {
       if (config::video.vk.rc_mode == 4) {
         ctx->rc_min_rate = 0;
       }
+    }
+
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) override {
+      stereo_cfg = cfg;
     }
 
     int set_frame(AVFrame *new_frame, AVBufferRef *hw_frames_ctx_buf) override {
@@ -372,6 +411,31 @@ namespace vk {
         target.views_created = true;
       }
 
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo_active()) {
+        const auto ctrl_gen = stereo3d_control::generation();
+        if (ctrl_gen != stereo.live_gen) {
+          const auto st = stereo3d_control::snapshot();
+          if (st.stream_active) {
+            stereo_cfg.separation = st.separation;
+            stereo_cfg.convergence = st.convergence;
+            stereo_cfg.hud_flatten = st.hud_flatten;
+            stereo_cfg.hud_strength = st.hud_strength;
+            stereo_cfg.depth_invert = st.depth_invert;
+            stereo_cfg.depth_debug = st.depth_debug;
+            stereo_cfg.eye_swap = st.eye_swap;
+            if (stereo.depth_engine) {
+              stereo.depth_engine->update_hud_settings(st.hud_flatten, st.hud_strength);
+            }
+          }
+          stereo.live_gen = ctrl_gen;
+        }
+        if (!prepare_stereo_frame(submission_slot)) {
+          return -1;
+        }
+      }
+#endif
+
       update_descriptors(submission_slot);
 
       // Fill push constants
@@ -384,12 +448,32 @@ namespace vk {
       push.y_invert = descriptor.y_invert ? 1 : 0;
 
       if (descriptor.data) {
-        float scale_x = (float) frame->width / width;
-        float scale_y = (float) frame->height / height;
-        push.cursor_pos[0] = (int32_t) ((descriptor.x - offset_x) * scale_x);
-        push.cursor_pos[1] = (int32_t) ((descriptor.y - offset_y) * scale_y);
-        push.cursor_size[0] = (int32_t) (descriptor.width * scale_x);
-        push.cursor_size[1] = (int32_t) (descriptor.height * scale_y);
+        if (stereo_active()) {
+          const float half_w = static_cast<float>(std::max(1, frame->width / 2));
+          const float dst_h = static_cast<float>(frame->height);
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+          const float x_stretch = (stereo_cfg.mode == 3) ? 2.0f : 1.0f;
+#else
+          const float x_stretch = 1.0f;
+#endif
+          const float eye_display_w = half_w * x_stretch;
+          const float sc = std::min(eye_display_w / static_cast<float>(width), dst_h / static_cast<float>(height));
+          const float sc_x = sc / x_stretch;
+          const float sc_y = sc;
+          const float fit_off_x = 0.5f * (half_w - static_cast<float>(width) * sc_x);
+          const float fit_off_y = 0.5f * (dst_h - static_cast<float>(height) * sc_y);
+          push.cursor_pos[0] = static_cast<int32_t>(std::lround(fit_off_x + (descriptor.x - offset_x) * sc_x));
+          push.cursor_pos[1] = static_cast<int32_t>(std::lround(fit_off_y + (descriptor.y - offset_y) * sc_y));
+          push.cursor_size[0] = static_cast<int32_t>(std::lround(descriptor.width * sc_x));
+          push.cursor_size[1] = static_cast<int32_t>(std::lround(descriptor.height * sc_y));
+        } else {
+          float scale_x = (float) frame->width / width;
+          float scale_y = (float) frame->height / height;
+          push.cursor_pos[0] = (int32_t) ((descriptor.x - offset_x) * scale_x);
+          push.cursor_pos[1] = (int32_t) ((descriptor.y - offset_y) * scale_y);
+          push.cursor_size[0] = (int32_t) (descriptor.width * scale_x);
+          push.cursor_size[1] = (int32_t) (descriptor.height * scale_y);
+        }
       } else {
         push.cursor_size[0] = 0;
       }
@@ -399,27 +483,49 @@ namespace vk {
     }
 
   private:
+    bool stereo_active() const {
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      return stereo_cfg.mode >= 1 && stereo_cfg.mode <= 4;
+#else
+      return false;
+#endif
+    }
+
     bool create_compute_pipeline() {
+      const bool use_stereo = stereo_active();
       // Shader module
       VkShaderModuleCreateInfo shader_ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      shader_ci.codeSize = use_stereo ? rgb2yuv_rgbd_comp_spv_size : rgb2yuv_comp_spv_size;
+      shader_ci.pCode = use_stereo ? rgb2yuv_rgbd_comp_spv_data.data() : rgb2yuv_comp_spv_data.data();
+#else
       shader_ci.codeSize = rgb2yuv_comp_spv_size;
       shader_ci.pCode = rgb2yuv_comp_spv_data.data();
+#endif
       VK_CHECK_BOOL(vkCreateShaderModule(vk_dev.dev, &shader_ci, nullptr, &compute.shader_module));
 
-      // Descriptor set layout: binding 0=sampler, 1=Y storage, 2=UV storage, 3=cursor sampler
-      std::array<VkDescriptorSetLayoutBinding, 4> bindings = {};
+      // Descriptor set layout:
+      // 0=rgb sampler, 1=Y storage, 2=UV storage, 3=cursor sampler,
+      // and when stereo: 4=depth_hud sampler, 5=readback_out storage.
+      std::array<VkDescriptorSetLayoutBinding, 6> bindings = {};
       bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
       bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
       bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
       bindings[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+      bindings[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+      bindings[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 
       VkDescriptorSetLayoutCreateInfo ds_layout_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-      ds_layout_ci.bindingCount = bindings.size();
+      ds_layout_ci.bindingCount = use_stereo ? 6u : 4u;
       ds_layout_ci.pBindings = bindings.data();
       VK_CHECK_BOOL(vkCreateDescriptorSetLayout(vk_dev.dev, &ds_layout_ci, nullptr, &compute.ds_layout));
 
       // Push constant range
-      VkPushConstantRange pc_range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants)};
+      VkPushConstantRange pc_range = {
+        VK_SHADER_STAGE_COMPUTE_BIT,
+        0,
+        static_cast<uint32_t>(use_stereo ? sizeof(StereoPushConstants) : sizeof(PushConstants)),
+      };
 
       VkPipelineLayoutCreateInfo pl_ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
       pl_ci.setLayoutCount = 1;
@@ -438,9 +544,11 @@ namespace vk {
       VK_CHECK_BOOL(vkCreateComputePipelines(vk_dev.dev, VK_NULL_HANDLE, 1, &comp_ci, nullptr, &compute.pipeline));
 
       // Descriptor pool
+      const uint32_t sampler_mult = use_stereo ? 3u : 2u;
+      const uint32_t storage_mult = use_stereo ? 3u : 2u;
       std::array<VkDescriptorPoolSize, 2> pool_sizes = {{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * CMD_RING_SIZE},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * CMD_RING_SIZE},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampler_mult * CMD_RING_SIZE},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, storage_mult * CMD_RING_SIZE},
       }};
       VkDescriptorPoolCreateInfo pool_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
       pool_ci.maxSets = CMD_RING_SIZE;
@@ -467,6 +575,12 @@ namespace vk {
       if (!create_cursor_image(cursor, 1, 1, nullptr)) {
         return false;
       }
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (use_stereo && !create_stereo_resources()) {
+        return false;
+      }
+#endif
 
       return true;
     }
@@ -571,6 +685,23 @@ namespace vk {
       return 0;
     }
 
+    void drain_slot_readback([[maybe_unused]] std::size_t slot) {
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo.readback_pending[slot]) {
+        stereo.readback_pending[slot] = false;
+        if (stereo.depth_engine && stereo.readback_mapped[slot]) {
+          stereo.depth_engine->submit_frame(
+            static_cast<const std::uint8_t *>(stereo.readback_mapped[slot]),
+            stereo.rb_w,
+            stereo.rb_h,
+            stereo.rb_w * 4,
+            false
+          );
+        }
+      }
+#endif
+    }
+
     bool prepare_submission_slot(std::size_t slot) {
       if (cmd.in_flight[slot]) {
         const auto wait_result = vkWaitForFences(
@@ -585,6 +716,7 @@ namespace vk {
           return false;
         }
         cmd.in_flight[slot] = false;
+        drain_slot_readback(slot);
       }
 
       const auto reset_fence_result = vkResetFences(vk_dev.dev, 1, &cmd.fences[slot]);
@@ -614,10 +746,11 @@ namespace vk {
           std::numeric_limits<std::uint64_t>::max()
         );
         if (result != VK_SUCCESS) {
-          BOOST_LOG(error) << "vkWaitForFences failed while replacing cursor: " << result;
+          BOOST_LOG(error) << "vkWaitForFences failed while waiting for submissions: " << result;
           return false;
         }
         cmd.in_flight[slot] = false;
+        drain_slot_readback(slot);
       }
       return true;
     }
@@ -1040,13 +1173,306 @@ namespace vk {
       VkDescriptorImageInfo uv_info = {VK_NULL_HANDLE, target.uv_view, VK_IMAGE_LAYOUT_GENERAL};
       VkDescriptorImageInfo cursor_info = {compute.sampler, cursor.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
-      std::array<VkWriteDescriptorSet, 4> writes = {};
+      std::array<VkWriteDescriptorSet, 6> writes = {};
       writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compute.desc_sets[slot], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &src_info, nullptr, nullptr};
       writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compute.desc_sets[slot], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y_info, nullptr, nullptr};
       writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compute.desc_sets[slot], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv_info, nullptr, nullptr};
       writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compute.desc_sets[slot], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cursor_info, nullptr, nullptr};
-      vkUpdateDescriptorSets(vk_dev.dev, writes.size(), writes.data(), 0, nullptr);
+
+      uint32_t write_count = 4;
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      VkDescriptorImageInfo depth_info = {};
+      VkDescriptorImageInfo rb_info = {};
+      if (stereo_active()) {
+        depth_info = {compute.sampler, stereo.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        rb_info = {VK_NULL_HANDLE, stereo.readback_view, VK_IMAGE_LAYOUT_GENERAL};
+        writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compute.desc_sets[slot], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth_info, nullptr, nullptr};
+        writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, compute.desc_sets[slot], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rb_info, nullptr, nullptr};
+        write_count = 6;
+      }
+#endif
+      vkUpdateDescriptorSets(vk_dev.dev, write_count, writes.data(), 0, nullptr);
     }
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    bool recreate_depth_image(int w, int h) {
+      if (w <= 0 || h <= 0) {
+        return false;
+      }
+      if (stereo.depth_image != VK_NULL_HANDLE) {
+        if (!wait_for_all_submissions()) {
+          return false;
+        }
+        if (stereo.depth_view) {
+          vkDestroyImageView(vk_dev.dev, stereo.depth_view, nullptr);
+          stereo.depth_view = VK_NULL_HANDLE;
+        }
+        vkDestroyImage(vk_dev.dev, stereo.depth_image, nullptr);
+        stereo.depth_image = VK_NULL_HANDLE;
+        if (stereo.depth_mem) {
+          vkFreeMemory(vk_dev.dev, stereo.depth_mem, nullptr);
+          stereo.depth_mem = VK_NULL_HANDLE;
+        }
+      }
+
+      VkImageCreateInfo img_ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      img_ci.imageType = VK_IMAGE_TYPE_2D;
+      img_ci.format = VK_FORMAT_R8G8_UNORM;
+      img_ci.extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+      img_ci.mipLevels = 1;
+      img_ci.arrayLayers = 1;
+      img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+      img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+      img_ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      VK_CHECK_BOOL(vkCreateImage(vk_dev.dev, &img_ci, nullptr, &stereo.depth_image));
+
+      VkMemoryRequirements mem_req;
+      vkGetImageMemoryRequirements(vk_dev.dev, stereo.depth_image, &mem_req);
+      const auto dev_mem = find_memory_type(mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+      if (!dev_mem) {
+        BOOST_LOG(error) << "No device-local Vulkan memory type for Stereo3D depth image"sv;
+        return false;
+      }
+      VkMemoryAllocateInfo alloc_ci = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      alloc_ci.allocationSize = mem_req.size;
+      alloc_ci.memoryTypeIndex = *dev_mem;
+      VK_CHECK_BOOL(vkAllocateMemory(vk_dev.dev, &alloc_ci, nullptr, &stereo.depth_mem));
+      VK_CHECK_BOOL(vkBindImageMemory(vk_dev.dev, stereo.depth_image, stereo.depth_mem, 0));
+
+      VkImageViewCreateInfo view_ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      view_ci.image = stereo.depth_image;
+      view_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view_ci.format = VK_FORMAT_R8G8_UNORM;
+      view_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      VK_CHECK_BOOL(vkCreateImageView(vk_dev.dev, &view_ci, nullptr, &stereo.depth_view));
+
+      stereo.depth_w = w;
+      stereo.depth_h = h;
+      stereo.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      return true;
+    }
+
+    bool ensure_depth_staging(std::size_t slot, VkDeviceSize bytes) {
+      if (stereo.depth_staging_size[slot] >= bytes && stereo.depth_staging[slot] != VK_NULL_HANDLE) {
+        return true;
+      }
+      if (stereo.depth_staging[slot]) {
+        vkDestroyBuffer(vk_dev.dev, stereo.depth_staging[slot], nullptr);
+        stereo.depth_staging[slot] = VK_NULL_HANDLE;
+      }
+      if (stereo.depth_staging_mem[slot]) {
+        vkFreeMemory(vk_dev.dev, stereo.depth_staging_mem[slot], nullptr);
+        stereo.depth_staging_mem[slot] = VK_NULL_HANDLE;
+      }
+      stereo.depth_staging_size[slot] = 0;
+
+      VkBufferCreateInfo buf_ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      buf_ci.size = bytes;
+      buf_ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      VK_CHECK_BOOL(vkCreateBuffer(vk_dev.dev, &buf_ci, nullptr, &stereo.depth_staging[slot]));
+
+      VkMemoryRequirements mem_req;
+      vkGetBufferMemoryRequirements(vk_dev.dev, stereo.depth_staging[slot], &mem_req);
+      const auto host_mem = find_memory_type(
+        mem_req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        false
+      );
+      if (!host_mem) {
+        BOOST_LOG(error) << "No host-visible coherent Vulkan memory type for Stereo3D depth staging"sv;
+        return false;
+      }
+      VkMemoryAllocateInfo alloc_ci = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      alloc_ci.allocationSize = mem_req.size;
+      alloc_ci.memoryTypeIndex = *host_mem;
+      VK_CHECK_BOOL(vkAllocateMemory(vk_dev.dev, &alloc_ci, nullptr, &stereo.depth_staging_mem[slot]));
+      VK_CHECK_BOOL(vkBindBufferMemory(vk_dev.dev, stereo.depth_staging[slot], stereo.depth_staging_mem[slot], 0));
+      stereo.depth_staging_size[slot] = bytes;
+      return true;
+    }
+
+    bool create_stereo_resources() {
+      if (width <= 0 || height <= 0) {
+        return false;
+      }
+      const float rb_scale = std::min(1.0f, 256.0f / static_cast<float>(std::max(width, height)));
+      stereo.rb_w = std::max(16, static_cast<int>(std::lround(width * rb_scale)));
+      stereo.rb_h = std::max(16, static_cast<int>(std::lround(height * rb_scale)));
+
+      VkImageCreateInfo rb_img_ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      rb_img_ci.imageType = VK_IMAGE_TYPE_2D;
+      rb_img_ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+      rb_img_ci.extent = {static_cast<uint32_t>(stereo.rb_w), static_cast<uint32_t>(stereo.rb_h), 1};
+      rb_img_ci.mipLevels = 1;
+      rb_img_ci.arrayLayers = 1;
+      rb_img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+      rb_img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+      rb_img_ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      VK_CHECK_BOOL(vkCreateImage(vk_dev.dev, &rb_img_ci, nullptr, &stereo.readback_image));
+
+      VkMemoryRequirements mem_req;
+      vkGetImageMemoryRequirements(vk_dev.dev, stereo.readback_image, &mem_req);
+      const auto dev_mem = find_memory_type(mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+      if (!dev_mem) {
+        BOOST_LOG(error) << "No device-local Vulkan memory type for Stereo3D readback image"sv;
+        return false;
+      }
+      VkMemoryAllocateInfo alloc_ci = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      alloc_ci.allocationSize = mem_req.size;
+      alloc_ci.memoryTypeIndex = *dev_mem;
+      VK_CHECK_BOOL(vkAllocateMemory(vk_dev.dev, &alloc_ci, nullptr, &stereo.readback_mem));
+      VK_CHECK_BOOL(vkBindImageMemory(vk_dev.dev, stereo.readback_image, stereo.readback_mem, 0));
+
+      VkImageViewCreateInfo rb_view_ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      rb_view_ci.image = stereo.readback_image;
+      rb_view_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      rb_view_ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+      rb_view_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      VK_CHECK_BOOL(vkCreateImageView(vk_dev.dev, &rb_view_ci, nullptr, &stereo.readback_view));
+      stereo.readback_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+      const VkDeviceSize rb_bytes = static_cast<VkDeviceSize>(stereo.rb_w) * stereo.rb_h * 4;
+      for (int slot = 0; slot < CMD_RING_SIZE; ++slot) {
+        VkBufferCreateInfo buf_ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buf_ci.size = rb_bytes;
+        buf_ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VK_CHECK_BOOL(vkCreateBuffer(vk_dev.dev, &buf_ci, nullptr, &stereo.readback_buf[slot]));
+
+        vkGetBufferMemoryRequirements(vk_dev.dev, stereo.readback_buf[slot], &mem_req);
+        const auto host_mem = find_memory_type(
+          mem_req.memoryTypeBits,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+          false
+        );
+        if (!host_mem) {
+          BOOST_LOG(error) << "No host-visible coherent Vulkan memory type for Stereo3D readback buffer"sv;
+          return false;
+        }
+        alloc_ci.allocationSize = mem_req.size;
+        alloc_ci.memoryTypeIndex = *host_mem;
+        VK_CHECK_BOOL(vkAllocateMemory(vk_dev.dev, &alloc_ci, nullptr, &stereo.readback_mem_buf[slot]));
+        VK_CHECK_BOOL(vkBindBufferMemory(vk_dev.dev, stereo.readback_buf[slot], stereo.readback_mem_buf[slot], 0));
+        VK_CHECK_BOOL(vkMapMemory(vk_dev.dev, stereo.readback_mem_buf[slot], 0, rb_bytes, 0, &stereo.readback_mapped[slot]));
+      }
+
+      if (!recreate_depth_image(1, 1)) {
+        return false;
+      }
+      stereo.depth_needs_neutral = true;
+      BOOST_LOG(info) << "Stereo3D: Vulkan compute pipeline enabled mode=" << stereo_cfg.mode
+                      << " readback=" << stereo.rb_w << 'x' << stereo.rb_h;
+      return true;
+    }
+
+    bool prepare_stereo_frame(std::size_t slot) {
+      if (!stereo.engine_init_attempted) {
+        stereo.engine_init_attempted = true;
+        stereo3d::EngineConfig ecfg;
+        ecfg.model_dir = stereo_cfg.model_dir;
+        ecfg.depth_fps = stereo_cfg.depth_fps;
+        ecfg.hud_flatten = stereo_cfg.hud_flatten;
+        ecfg.hud_strength = stereo_cfg.hud_strength;
+        auto engine = std::make_unique<stereo3d::AsyncDepthEngine>();
+        std::string status;
+        if (engine->init(ecfg, status)) {
+          BOOST_LOG(info) << "Stereo3D: depth engine ready: "sv << status;
+          stereo.depth_engine = std::move(engine);
+        } else {
+          BOOST_LOG(error) << "Stereo3D: depth engine failed: "sv << status << "; using flat depth"sv;
+        }
+      }
+
+      stereo.upload_pending_for_dispatch = false;
+      const uint8_t *src_bytes = nullptr;
+      std::size_t byte_count = 0;
+
+      if (stereo.depth_engine && stereo.depth_engine->fetch_latest_rg8(stereo.latest_rg8) &&
+          stereo.latest_rg8.width > 0 && stereo.latest_rg8.height > 0 &&
+          stereo.latest_rg8.rg8.size() == static_cast<std::size_t>(stereo.latest_rg8.width) * stereo.latest_rg8.height * 2) {
+        if (stereo.latest_rg8.width != stereo.depth_w || stereo.latest_rg8.height != stereo.depth_h) {
+          if (!recreate_depth_image(stereo.latest_rg8.width, stereo.latest_rg8.height)) {
+            return false;
+          }
+        }
+        src_bytes = stereo.latest_rg8.rg8.data();
+        byte_count = stereo.latest_rg8.rg8.size();
+      } else if (stereo.depth_needs_neutral) {
+        static constexpr uint8_t kNeutralRg8[2] {128, 0};
+        src_bytes = kNeutralRg8;
+        byte_count = sizeof(kNeutralRg8);
+      }
+
+      if (src_bytes && byte_count > 0) {
+        if (!ensure_depth_staging(slot, static_cast<VkDeviceSize>(byte_count))) {
+          return false;
+        }
+        void *mapped = nullptr;
+        VK_CHECK_BOOL(vkMapMemory(vk_dev.dev, stereo.depth_staging_mem[slot], 0, byte_count, 0, &mapped));
+        std::memcpy(mapped, src_bytes, byte_count);
+        vkUnmapMemory(vk_dev.dev, stereo.depth_staging_mem[slot]);
+        stereo.upload_pending_for_dispatch = true;
+        stereo.upload_bytes_for_dispatch = byte_count;
+        stereo.depth_needs_neutral = false;
+      }
+      return true;
+    }
+
+    void destroy_stereo_resources() {
+      stereo.depth_engine.reset();
+      for (int slot = 0; slot < CMD_RING_SIZE; ++slot) {
+        if (stereo.readback_mapped[slot] && stereo.readback_mem_buf[slot]) {
+          vkUnmapMemory(vk_dev.dev, stereo.readback_mem_buf[slot]);
+          stereo.readback_mapped[slot] = nullptr;
+        }
+        if (stereo.readback_buf[slot]) {
+          vkDestroyBuffer(vk_dev.dev, stereo.readback_buf[slot], nullptr);
+          stereo.readback_buf[slot] = VK_NULL_HANDLE;
+        }
+        if (stereo.readback_mem_buf[slot]) {
+          vkFreeMemory(vk_dev.dev, stereo.readback_mem_buf[slot], nullptr);
+          stereo.readback_mem_buf[slot] = VK_NULL_HANDLE;
+        }
+        if (stereo.depth_staging[slot]) {
+          vkDestroyBuffer(vk_dev.dev, stereo.depth_staging[slot], nullptr);
+          stereo.depth_staging[slot] = VK_NULL_HANDLE;
+        }
+        if (stereo.depth_staging_mem[slot]) {
+          vkFreeMemory(vk_dev.dev, stereo.depth_staging_mem[slot], nullptr);
+          stereo.depth_staging_mem[slot] = VK_NULL_HANDLE;
+        }
+        stereo.depth_staging_size[slot] = 0;
+        stereo.readback_pending[slot] = false;
+      }
+      if (stereo.readback_view) {
+        vkDestroyImageView(vk_dev.dev, stereo.readback_view, nullptr);
+        stereo.readback_view = VK_NULL_HANDLE;
+      }
+      if (stereo.readback_image) {
+        vkDestroyImage(vk_dev.dev, stereo.readback_image, nullptr);
+        stereo.readback_image = VK_NULL_HANDLE;
+      }
+      if (stereo.readback_mem) {
+        vkFreeMemory(vk_dev.dev, stereo.readback_mem, nullptr);
+        stereo.readback_mem = VK_NULL_HANDLE;
+      }
+      if (stereo.depth_view) {
+        vkDestroyImageView(vk_dev.dev, stereo.depth_view, nullptr);
+        stereo.depth_view = VK_NULL_HANDLE;
+      }
+      if (stereo.depth_image) {
+        vkDestroyImage(vk_dev.dev, stereo.depth_image, nullptr);
+        stereo.depth_image = VK_NULL_HANDLE;
+      }
+      if (stereo.depth_mem) {
+        vkFreeMemory(vk_dev.dev, stereo.depth_mem, nullptr);
+        stereo.depth_mem = VK_NULL_HANDLE;
+      }
+      stereo.readback_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      stereo.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      stereo.depth_w = 0;
+      stereo.depth_h = 0;
+    }
+#endif
 
     int dispatch_compute(std::size_t slot, AVVkFrame *vk_frame) {
       int num_imgs = 0;
@@ -1146,14 +1572,162 @@ namespace vk {
       target_dependency.pImageMemoryBarriers = dst_barriers.data();
       vkCmdPipelineBarrier2(cmd_buf, &target_dependency);
 
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      const bool use_stereo = stereo_active();
+      const bool do_readback = use_stereo && stereo.depth_engine && stereo.depth_engine->wants_input_frame();
+      if (use_stereo) {
+        if (stereo.upload_pending_for_dispatch) {
+          VkImageMemoryBarrier2 depth_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+          depth_barrier.srcStageMask = (stereo.depth_layout == VK_IMAGE_LAYOUT_UNDEFINED) ?
+                                         VK_PIPELINE_STAGE_2_NONE :
+                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+          depth_barrier.srcAccessMask = (stereo.depth_layout == VK_IMAGE_LAYOUT_UNDEFINED) ?
+                                          VK_ACCESS_2_NONE :
+                                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+          depth_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+          depth_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+          depth_barrier.oldLayout = stereo.depth_layout;
+          depth_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          depth_barrier.image = stereo.depth_image;
+          depth_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          depth_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          depth_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+
+          VkDependencyInfo depth_dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+          depth_dep.imageMemoryBarrierCount = 1;
+          depth_dep.pImageMemoryBarriers = &depth_barrier;
+          vkCmdPipelineBarrier2(cmd_buf, &depth_dep);
+
+          VkBufferImageCopy depth_copy {};
+          depth_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+          depth_copy.imageExtent = {static_cast<uint32_t>(stereo.depth_w), static_cast<uint32_t>(stereo.depth_h), 1};
+          vkCmdCopyBufferToImage(cmd_buf, stereo.depth_staging[slot], stereo.depth_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depth_copy);
+
+          depth_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+          depth_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+          depth_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+          depth_barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+          depth_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          depth_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          vkCmdPipelineBarrier2(cmd_buf, &depth_dep);
+          stereo.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+
+        if (stereo.readback_layout != VK_IMAGE_LAYOUT_GENERAL) {
+          VkImageMemoryBarrier2 rb_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+          rb_barrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+          rb_barrier.srcAccessMask = VK_ACCESS_2_NONE;
+          rb_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+          rb_barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+          rb_barrier.oldLayout = stereo.readback_layout;
+          rb_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+          rb_barrier.image = stereo.readback_image;
+          rb_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          rb_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          rb_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+
+          VkDependencyInfo rb_dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+          rb_dep.imageMemoryBarrierCount = 1;
+          rb_dep.pImageMemoryBarriers = &rb_barrier;
+          vkCmdPipelineBarrier2(cmd_buf, &rb_dep);
+          stereo.readback_layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+      }
+#endif
+
       // Bind pipeline and dispatch
       vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, compute.pipeline);
       vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, compute.pipeline_layout, 0, 1, &compute.desc_sets[slot], 0, nullptr);
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (use_stereo) {
+        StereoPushConstants spc {};
+        spc.color_vec_y = push.color_vec_y;
+        spc.color_vec_u = push.color_vec_u;
+        spc.color_vec_v = push.color_vec_v;
+        spc.range_y = push.range_y;
+        spc.range_uv = push.range_uv;
+        spc.src_offset = push.src_offset;
+        spc.src_size = push.src_size;
+        spc.dst_size = push.dst_size;
+        spc.cursor_pos = push.cursor_pos;
+        spc.cursor_size = push.cursor_size;
+        spc.y_invert = push.y_invert;
+        spc.stereo_packed = (stereo_cfg.mode & 0xFF) |
+                            (do_readback ? 256 : 0) |
+                            (stereo_cfg.depth_invert ? 512 : 0) |
+                            (stereo_cfg.eye_swap ? 1024 : 0) |
+                            (stereo_cfg.depth_debug ? 2048 : 0);
+        spc.separation = stereo_cfg.separation;
+        spc.convergence = stereo_cfg.convergence;
+        spc.hud_plane_depth = stereo_cfg.convergence;
+        spc.guided_eps = 0.01f;
+        vkCmdPushConstants(cmd_buf, compute.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StereoPushConstants), &spc);
+      } else {
+        vkCmdPushConstants(cmd_buf, compute.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &push);
+      }
+
+      uint32_t dispatch_w = static_cast<uint32_t>(std::max(frame->width, do_readback ? stereo.rb_w : 0));
+      uint32_t dispatch_h = static_cast<uint32_t>(std::max(frame->height, do_readback ? stereo.rb_h : 0));
+      uint32_t gx = (dispatch_w + 15) / 16;
+      uint32_t gy = (dispatch_h + 15) / 16;
+      vkCmdDispatch(cmd_buf, gx, gy, 1);
+
+      if (do_readback) {
+        VkImageMemoryBarrier2 rb_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        rb_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        rb_barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        rb_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        rb_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        rb_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rb_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        rb_barrier.image = stereo.readback_image;
+        rb_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        rb_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rb_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+
+        VkDependencyInfo rb_dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        rb_dep.imageMemoryBarrierCount = 1;
+        rb_dep.pImageMemoryBarriers = &rb_barrier;
+        vkCmdPipelineBarrier2(cmd_buf, &rb_dep);
+
+        VkBufferImageCopy rb_copy {};
+        rb_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rb_copy.imageExtent = {static_cast<uint32_t>(stereo.rb_w), static_cast<uint32_t>(stereo.rb_h), 1};
+        vkCmdCopyImageToBuffer(cmd_buf, stereo.readback_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stereo.readback_buf[slot], 1, &rb_copy);
+
+        rb_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        rb_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        rb_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        rb_barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        rb_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        rb_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+        VkBufferMemoryBarrier2 buf_barrier = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        buf_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        buf_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        buf_barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        buf_barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        buf_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        buf_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        buf_barrier.buffer = stereo.readback_buf[slot];
+        buf_barrier.offset = 0;
+        buf_barrier.size = VK_WHOLE_SIZE;
+
+        VkDependencyInfo post_copy_dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        post_copy_dep.bufferMemoryBarrierCount = 1;
+        post_copy_dep.pBufferMemoryBarriers = &buf_barrier;
+        post_copy_dep.imageMemoryBarrierCount = 1;
+        post_copy_dep.pImageMemoryBarriers = &rb_barrier;
+        vkCmdPipelineBarrier2(cmd_buf, &post_copy_dep);
+        stereo.readback_layout = VK_IMAGE_LAYOUT_GENERAL;
+      }
+#else
       vkCmdPushConstants(cmd_buf, compute.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &push);
 
       uint32_t gx = (frame->width + 15) / 16;
       uint32_t gy = (frame->height + 15) / 16;
       vkCmdDispatch(cmd_buf, gx, gy, 1);
+#endif
 
       if (!source.staging) {
         src_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1229,6 +1803,9 @@ namespace vk {
         return -1;
       }
       cmd.in_flight[slot] = true;
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      stereo.readback_pending[slot] = do_readback;
+#endif
       cursor.needs_transition = false;
 
       // Update frame layouts for FFmpeg
@@ -1286,9 +1863,15 @@ namespace vk {
 
     void cleanup_pipeline() {
       if (!vk_dev.dev) {
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+        stereo.depth_engine.reset();
+#endif
         return;
       }
       vkDeviceWaitIdle(vk_dev.dev);
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      destroy_stereo_resources();
+#endif
       for (auto &source : cmd.sources) {
         destroy_src_image(source);
       }
@@ -1423,6 +2006,42 @@ namespace vk {
 
     // Push constants (color matrix)
     PushConstants push = {};
+
+    platf::stereo_depth_config_t stereo_cfg {};
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    struct stereo_state_t {
+      int rb_w = 0;
+      int rb_h = 0;
+      VkImage readback_image = VK_NULL_HANDLE;
+      VkDeviceMemory readback_mem = VK_NULL_HANDLE;
+      VkImageView readback_view = VK_NULL_HANDLE;
+      VkImageLayout readback_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      std::array<VkBuffer, CMD_RING_SIZE> readback_buf {};
+      std::array<VkDeviceMemory, CMD_RING_SIZE> readback_mem_buf {};
+      std::array<void *, CMD_RING_SIZE> readback_mapped {};
+      std::array<bool, CMD_RING_SIZE> readback_pending {};
+
+      VkImage depth_image = VK_NULL_HANDLE;
+      VkDeviceMemory depth_mem = VK_NULL_HANDLE;
+      VkImageView depth_view = VK_NULL_HANDLE;
+      VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      int depth_w = 0;
+      int depth_h = 0;
+      std::array<VkBuffer, CMD_RING_SIZE> depth_staging {};
+      std::array<VkDeviceMemory, CMD_RING_SIZE> depth_staging_mem {};
+      std::array<VkDeviceSize, CMD_RING_SIZE> depth_staging_size {};
+
+      bool depth_needs_neutral = true;
+      bool engine_init_attempted = false;
+      std::unique_ptr<stereo3d::AsyncDepthEngine> depth_engine;
+      stereo3d::DepthHudFrame latest_rg8 {};
+      bool upload_pending_for_dispatch = false;
+      std::size_t upload_bytes_for_dispatch = 0;
+      std::uint64_t live_gen = 0;
+    };
+
+    stereo_state_t stereo = {};
+#endif
 
     AVHWFramesContext *ffmpeg_frames_ctx = nullptr;
     AVHWDeviceContext *ffmpeg_device_ctx = nullptr;

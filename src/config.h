@@ -264,6 +264,15 @@ namespace config {
     std::string fallback_mode;
     bool ignore_encoder_probe_failure;
     bool wgc_direct_encoder_input;  ///< GPU encoders read the WGC helper's shared frame directly instead of a host-side snapshot copy made on the capture device.
+
+    // Host-side AI stereo 3D (RGB+D / SBS) defaults (overrideable per launch request)
+    std::string stereo_depth_mode = "off";
+    int stereo_depth_fps = 30;
+    bool stereo_depth_hud_flatten = true;
+    int stereo_depth_hud_strength = 85;
+    int stereo_depth_render_scale = 2;
+    int stereo_depth_bridge_port = 47995;
+    std::string stereo_depth_model_dir;
   };
 
   struct audio_t {

@@ -1,0 +1,147 @@
+name: CI-Stereo3D
+
+on:
+  push:
+    branches:
+      - "feat/**"
+      - "feature/**"
+      - "stereo3d*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-stereo3d-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-stereo3d:
+    name: Linux Arch Stereo3D Build & Syntax Check
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syy --disable-download-timeout --noconfirm archlinux-keyring
+          pacman -Syu --disable-download-timeout --needed --noconfirm \
+            base-devel cmake ninja git pkgconf curl openssl opus sqlite \
+            libpng libjpeg-turbo libwebp libva libdrm mesa libglvnd \
+            libevdev libpipewire libpulse libx11 libxcb libxfixes libxrandr \
+            libxtst miniupnpc numactl wayland systemd-libs python python-jinja \
+            nlohmann-json libcap avahi icu shaderc vulkan-headers \
+            vulkan-icd-loader ncnn libmfx libnotify
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize Linux & Stereo3D submodules
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 --recursive \
+            third-party/build-deps \
+            third-party/glad \
+            third-party/inputtino \
+            third-party/libdisplaydevice \
+            third-party/libvirtualdisplay \
+            third-party/libvirtualdisplay-linux \
+            third-party/moonlight-common-c \
+            third-party/nanors \
+            third-party/nv-codec-headers \
+            third-party/plasma-wayland-protocols \
+            third-party/Simple-Web-Server \
+            third-party/tray \
+            third-party/wayland-protocols \
+            third-party/wlr-protocols \
+            third-party/libstereo3d-depth
+
+      - name: Configure CMake (SUNSHINE_ENABLE_STEREO_DEPTH=ON)
+        run: |
+          cmake -B build -G Ninja \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_WERROR=ON \
+            -DSUNSHINE_ENABLE_CUDA=OFF \
+            -DCUDA_FAIL_ON_MISSING=OFF \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_ENABLE_KWIN=OFF \
+            -DSUNSHINE_ENABLE_STEREO_DEPTH=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON | tee cmake-config.log
+          grep -q "stereo AI depth enabled" cmake-config.log
+          grep -q "ncnn Vulkan backend" cmake-config.log
+
+      - name: Build Vibepollo Stereo3D host binary
+        run: |
+          cmake --build build --target sunshine -j
+          ./build/vibepollo --version
+          test -s build/generated-src/shaders/rgb2yuv_rgbd.spv.inc
+
+      - name: Verify non-Stereo3D build compatibility (-USUNSHINE_BUILD_STEREO_DEPTH)
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, shlex, subprocess
+
+          root = pathlib.Path(".").resolve()
+          db = json.loads((root / "build/compile_commands.json").read_text())
+          targets = {
+              "src/nvhttp.cpp",
+              "src/confighttp.cpp",
+              "src/stereo3d_control.cpp",
+              "src/video.cpp",
+              "src/rtsp.cpp",
+              "src/config.cpp",
+              "src/process.cpp",
+              "src/stream.cpp",
+              "src/main.cpp",
+              "src/platform/linux/graphics.cpp",
+              "src/platform/linux/vaapi.cpp",
+              "src/platform/linux/vulkan_encode.cpp",
+          }
+          checked = set()
+          for entry in db:
+              f = pathlib.Path(entry["file"])
+              try:
+                  rel = str(f.relative_to(root))
+              except ValueError:
+                  continue
+              if rel not in targets or rel in checked:
+                  continue
+              args = shlex.split(entry["command"])
+              out = []
+              skip = False
+              for a in args:
+                  if skip:
+                      skip = False
+                      continue
+                  if a in ("-o", "-MF", "-MT"):
+                      skip = True
+                      continue
+                  if a == "-c" or a.startswith("-DSUNSHINE_BUILD_STEREO_DEPTH"):
+                      continue
+                  out.append(a)
+              out.extend(["-USUNSHINE_BUILD_STEREO_DEPTH", "-fsyntax-only", "-c", entry["file"]])
+              res = subprocess.run(out, cwd=entry["directory"], capture_output=True, text=True)
+              if res.returncode != 0:
+                  print(f"FAIL {rel}:\n{res.stderr}")
+                  raise SystemExit(1)
+              print(f"OK   {rel}")
+              checked.add(rel)
+          assert len(checked) == len(targets), (checked, targets)
+          print(f"SYNTAX_CHECK_PASSED={len(checked)}/{len(targets)}")
+          PY
+
+      - name: Upload Vibepollo Stereo3D Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibepollo-stereo3d-linux-x86_64
+          path: |
+            build/vibepollo
+            build/vibepollo-*
+            src_assets/linux/assets/shaders/opengl/ConvertY_Stereo.frag
+            src_assets/linux/assets/shaders/opengl/ConvertUV_Stereo.frag
+          if-no-files-found: error

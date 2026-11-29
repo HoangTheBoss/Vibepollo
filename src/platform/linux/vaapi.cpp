@@ -369,7 +369,7 @@ namespace va {
         return -1;
       }
 
-      auto sws_opt = egl::sws_t::make(width, height, frame->width, frame->height, hw_frames_ctx->sw_format);
+      auto sws_opt = egl::sws_t::make(width, height, frame->width, frame->height, hw_frames_ctx->sw_format, stereo_cfg);
       if (!sws_opt) {
         return -1;
       }
@@ -382,6 +382,10 @@ namespace va {
 
     void apply_colorspace() override {
       sws.apply_colorspace(colorspace);
+    }
+
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) override {
+      stereo_cfg = cfg;
     }
 
     va::display_t::pointer va_display;
@@ -400,6 +404,7 @@ namespace va {
 
     int width;
     int height;
+    platf::stereo_depth_config_t stereo_cfg {};
   };
 
   class va_ram_t: public va_t {
@@ -433,7 +438,7 @@ namespace va {
 
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
 
-      sws.convert(nv12->buf);
+      sws.convert(nv12->buf, descriptor.sequence != 0);
       return 0;
     }
 

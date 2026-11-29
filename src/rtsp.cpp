@@ -234,6 +234,14 @@ namespace rtsp_stream {
     // stream::session::alloc() moves these out of the clone on the startup worker.
     snapshot->client_do_cmds = client_do_cmds;
     snapshot->client_undo_cmds = client_undo_cmds;
+    snapshot->stereo_depth_mode = stereo_depth_mode;
+    snapshot->stereo_depth_output = stereo_depth_output;
+    snapshot->stereo_depth_fps = stereo_depth_fps;
+    snapshot->stereo_depth_hud_flatten = stereo_depth_hud_flatten;
+    snapshot->stereo_depth_hud_strength = stereo_depth_hud_strength;
+    snapshot->stereo_depth_render_scale = stereo_depth_render_scale;
+    snapshot->stereo_depth_separation = stereo_depth_separation;
+    snapshot->stereo_depth_convergence = stereo_depth_convergence;
     snapshot->virtual_display = virtual_display;
     snapshot->normal_vdd_identity_token = normal_vdd_identity_token;
     snapshot->normal_vdd_owner_uuid = normal_vdd_owner_uuid;
@@ -2426,6 +2434,13 @@ namespace rtsp_stream {
 
       config.monitor.input_only =
         session->input_only || session->role == remote_session::role_e::input;
+      config.monitor.stereo_depth_mode = session->stereo_depth_mode;
+      config.monitor.stereo_depth_output = session->stereo_depth_output;
+      config.monitor.stereo_depth_fps = session->stereo_depth_fps;
+      config.monitor.stereo_depth_hud_flatten = session->stereo_depth_hud_flatten;
+      config.monitor.stereo_depth_hud_strength = session->stereo_depth_hud_strength;
+      config.monitor.stereo_depth_separation = session->stereo_depth_separation;
+      config.monitor.stereo_depth_convergence = session->stereo_depth_convergence;
 
       // Validate that clientRefreshRateX100 is consistent with maxFPS.
       // Some clients send a stale or incorrect clientRefreshRateX100 (e.g. 6000 = 60fps)

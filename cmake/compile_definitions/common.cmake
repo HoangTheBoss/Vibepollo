@@ -111,6 +111,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/nvhttp.cpp"
         "${CMAKE_SOURCE_DIR}/src/nvhttp.h"
         "${CMAKE_SOURCE_DIR}/src/nvhttp_dispatch.h"
+        "${CMAKE_SOURCE_DIR}/src/stereo3d_control.cpp"
+        "${CMAKE_SOURCE_DIR}/src/stereo3d_control.h"
         "${CMAKE_SOURCE_DIR}/src/power_action.cpp"
         "${CMAKE_SOURCE_DIR}/src/power_action.h"
         "${CMAKE_SOURCE_DIR}/src/power_action_http.h"
@@ -349,3 +351,40 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${Boost_LIBRARIES}
         ${OPENSSL_LIBRARIES}
         ${PLATFORM_LIBRARIES})
+
+if(SUNSHINE_ENABLE_STEREO_DEPTH)
+    set(STEREO3D_DEPTH_SOURCE_DIR ""
+            CACHE PATH "Path to libstereo3d-depth source directory")
+    set(_stereo3d_depth_candidates)
+    if(STEREO3D_DEPTH_SOURCE_DIR)
+        list(APPEND _stereo3d_depth_candidates "${STEREO3D_DEPTH_SOURCE_DIR}")
+    endif()
+    list(APPEND _stereo3d_depth_candidates
+            "${CMAKE_SOURCE_DIR}/third-party/libstereo3d-depth"
+            "${CMAKE_SOURCE_DIR}/../libstereo3d-depth")
+    set(_stereo3d_depth_dir "")
+    foreach(_cand IN LISTS _stereo3d_depth_candidates)
+        if(EXISTS "${_cand}/CMakeLists.txt")
+            set(_stereo3d_depth_dir "${_cand}")
+            break()
+        endif()
+    endforeach()
+
+    if(_stereo3d_depth_dir)
+        set(STEREO3D_DEPTH_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${_stereo3d_depth_dir}"
+                "${CMAKE_BINARY_DIR}/stereo3d-depth" EXCLUDE_FROM_ALL)
+        list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_BUILD_STEREO_DEPTH=1)
+        list(APPEND SUNSHINE_EXTERNAL_LIBRARIES stereo3d_depth)
+        message(STATUS "Vibepollo: stereo AI depth enabled (${_stereo3d_depth_dir})")
+    else()
+        find_package(stereo3d_depth QUIET)
+        if(TARGET stereo3d::depth)
+            list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_BUILD_STEREO_DEPTH=1)
+            list(APPEND SUNSHINE_EXTERNAL_LIBRARIES stereo3d::depth)
+            message(STATUS "Vibepollo: stereo AI depth enabled (package stereo3d::depth)")
+        else()
+            message(STATUS "Vibepollo: SUNSHINE_ENABLE_STEREO_DEPTH is ON, but libstereo3d-depth was not found")
+        endif()
+    endif()
+endif()
