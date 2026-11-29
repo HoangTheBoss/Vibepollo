@@ -61,7 +61,11 @@ jobs:
             third-party/libstereo3d-depth
 
       - name: Configure CMake (SUNSHINE_ENABLE_STEREO_DEPTH=ON)
+        shell: bash
+        env:
+          BUILD_VERSION: 2.14.11-stereo3d
         run: |
+          set -euo pipefail
           cmake -B build -G Ninja \
             -DBUILD_DOCS=OFF \
             -DBUILD_TESTS=OFF \
@@ -71,6 +75,7 @@ jobs:
             -DSUNSHINE_ENABLE_TRAY=OFF \
             -DSUNSHINE_ENABLE_KWIN=OFF \
             -DSUNSHINE_ENABLE_STEREO_DEPTH=ON \
+            -DVIBESHINE_ALLOW_ZERO_VERSION=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON | tee cmake-config.log
           grep -q "stereo AI depth enabled" cmake-config.log
           grep -q "ncnn Vulkan backend" cmake-config.log
