@@ -8,17 +8,24 @@ on:
       - "stereo3d*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_windows_validation:
+        description: Run upstream Windows MSVC/MinGW validation instead of fast Linux Stereo3D check
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: ci-stereo3d-${{ github.ref }}
+  group: ci-stereo3d-${{ github.ref }}-${{ inputs.run_windows_validation == true && 'windows' || 'linux' }}
   cancel-in-progress: true
 
 jobs:
   linux-stereo3d:
     name: Linux Arch Stereo3D Build & Syntax Check
+    if: github.event_name != 'workflow_dispatch' || inputs.run_windows_validation != true
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -33,7 +40,7 @@ jobs:
             libevdev libpipewire libpulse libx11 libxcb libxfixes libxrandr \
             libxtst miniupnpc numactl wayland systemd-libs python python-jinja \
             nlohmann-json libcap avahi icu shaderc vulkan-headers \
-            vulkan-icd-loader ncnn libmfx libnotify
+            vulkan-icd-loader ncnn libmfx libnotify nodejs npm
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -151,3 +158,19 @@ jobs:
             src_assets/linux/assets/shaders/opengl/ConvertY_Stereo.frag
             src_assets/linux/assets/shaders/opengl/ConvertUV_Stereo.frag
           if-no-files-found: error
+
+  windows-validation:
+    name: Windows validation (upstream ci-windows)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows_validation == true
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      use_self_hosted: false
+      build_only: true
+      build_tests: true
+      release_commit: ${{ github.sha }}
+      release_version: '0.0.1'
+      symbol_product_name: Vibepollo
+      symbol_release_prefix: polo
