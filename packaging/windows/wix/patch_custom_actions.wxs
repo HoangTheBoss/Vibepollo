@@ -29,6 +29,10 @@
     <Property Id="ALLOW_LOCAL_VIRTUAL_GAMEPAD_TEST_PACKAGE" Value="$(var.VhfGamepadAllowLocalTest)" Secure="yes"/>
     <Property Id="USBIP_TRANSPORT_BUNDLED" Value="$(var.UsbIpTransportBundled)"/>
     <Property Id="INSTALL_USBIP_TRANSPORT" Value="0" Secure="yes"/>
+    <Property Id="STEREO3D_AI_MODEL_BUNDLED" Value="$(var.Stereo3dAiModelBundled)"/>
+    <Property Id="INSTALL_STEREO3D_AI_MODEL" Value="1" Secure="yes"/>
+    <Property Id="STEREO3D_RESHADE_BUNDLED" Value="$(var.Stereo3dReshadeBundled)"/>
+    <Property Id="INSTALL_STEREO3D_RESHADE" Value="1" Secure="yes"/>
     <Property Id="SKIP_REMOVE_CONFLICTING_PRODUCTS" Value="0" Secure="yes"/>
     <Condition Message="Administrator privileges are required.">Privileged</Condition>
     <Property Id="VIGEMBUS_PRESENT">

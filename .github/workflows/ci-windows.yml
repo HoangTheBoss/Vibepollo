@@ -941,6 +941,25 @@ jobs:
         run: |
           python .github/scripts/validate_windows_portable.py --repository . --build build --product $env:PORTABLE_PRODUCT --version $env:BUILD_VERSION --output ci-portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python - <<'PY'
+          import pathlib, zipfile
+          zips = list(pathlib.Path("ci-portable").glob("*-portable.zip"))
+          assert len(zips) == 1, zips
+          required = [
+              "assets/models/stereo3d/dpt256.param",
+              "assets/models/stereo3d/dpt256.bin",
+              "assets/shaders/directx/stereo3d_downscale_ps.hlsl",
+              "assets/shaders/directx/stereo3d_compose_ps.hlsl",
+              "plugins/stereo3d-reshade/vibepollo_stereo3d.addon64",
+              "plugins/stereo3d-reshade/vibepollo_stereo3d.addon32",
+              "plugins/stereo3d-reshade/install-reshade-addon.ps1",
+          ]
+          with zipfile.ZipFile(zips[0]) as zf:
+              by_suffix = {info.filename.split("/", 1)[1]: info.file_size for info in zf.infolist() if "/" in info.filename and not info.is_dir()}
+          for rel in required:
+              assert by_suffix.get(rel, 0) > 0, f"Missing or empty Stereo 3D portable asset: {rel}"
+          print(f"Verified {len(required)} Stereo 3D assets in {zips[0].name}")
+          PY
 
       - name: Upload Windows portable ZIP (CI only)
         if: github.event_name != 'pull_request' && inputs.release_version != '' && !startsWith(inputs.release_version, '0.0.0') && !startsWith(inputs.release_version, 'v0.0.0')
@@ -1055,6 +1074,43 @@ jobs:
           if (($actual -join "`n") -cne ($expected -join "`n")) {
             throw "Unsigned MSI VHF layout is not exact: $($actual -join ', ')"
           }
+          foreach ($stereoRel in @(
+            'Apollo\assets\models\stereo3d\dpt256.param',
+            'Apollo\assets\models\stereo3d\dpt256.bin',
+            'Apollo\assets\shaders\directx\stereo3d_downscale_ps.hlsl',
+            'Apollo\assets\shaders\directx\stereo3d_compose_ps.hlsl',
+            'Apollo\plugins\stereo3d-reshade\vibepollo_stereo3d.addon64',
+            'Apollo\plugins\stereo3d-reshade\vibepollo_stereo3d.addon32',
+            'Apollo\plugins\stereo3d-reshade\install-reshade-addon.ps1'
+          )) {
+            $stereoPath = Join-Path $extractRoot $stereoRel
+            if (-not (Test-Path -LiteralPath $stereoPath -PathType Leaf) -or (Get-Item -LiteralPath $stereoPath).Length -le 0) {
+              throw "Unsigned MSI Stereo 3D asset is missing or empty: $stereoRel"
+            }
+          }
+          $msiInstaller = New-Object -ComObject WindowsInstaller.Installer
+          $msiDb = $msiInstaller.OpenDatabase($msiPath, 0)
+          foreach ($propName in @('STEREO3D_AI_MODEL_BUNDLED', 'INSTALL_STEREO3D_AI_MODEL', 'STEREO3D_RESHADE_BUNDLED', 'INSTALL_STEREO3D_RESHADE')) {
+            $v = $msiDb.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$propName'")
+            $v.Execute()
+            $r = $v.Fetch()
+            $val = if ($null -ne $r) { $r.StringData(1) } else { $null }
+            $v.Close()
+            if ($val -cne '1') {
+              throw "Unsigned MSI must set $propName='1' (got '$val')."
+            }
+          }
+          foreach ($featureId in @('CM_C_stereo3d_ai_model', 'CM_C_stereo3d_reshade')) {
+            $v = $msiDb.OpenView("SELECT ``Level`` FROM ``Condition`` WHERE ``Feature_``='$featureId'")
+            $v.Execute()
+            $r = $v.Fetch()
+            $lvl = if ($null -ne $r) { $r.IntegerData(1) } else { $null }
+            $v.Close()
+            if ($lvl -ne 0) {
+              throw "Unsigned MSI Condition table missing Level=0 opt-out row for Feature '$featureId'."
+            }
+          }
+          Write-Host 'Verified Stereo 3D payloads, properties, and optional MSI feature conditions.'
 
       - name: Test packaged MSI version and validation safety
         # Run even when PR builds disable the application suite. This reads the

@@ -13,6 +13,14 @@ on:
         description: Run upstream Windows MSVC/MinGW validation instead of fast Linux Stereo3D check
         type: boolean
         default: false
+      windows_build_only:
+        description: Build & test only (skip VibepolloSetup.exe bootstrapper packaging and finalization)
+        type: boolean
+        default: false
+      windows_release_version:
+        description: Version string stamped into Windows MSI / portable ZIP / Setup EXE
+        type: string
+        default: '2.14.11-beta.1'
 
 permissions:
   contents: read
@@ -169,9 +177,9 @@ jobs:
     uses: ./.github/workflows/ci-windows.yml
     with:
       use_self_hosted: false
-      build_only: true
+      build_only: ${{ inputs.windows_build_only }}
       build_tests: true
       release_commit: ${{ github.sha }}
-      release_version: '0.0.1'
+      release_version: ${{ inputs.windows_release_version }}
       symbol_product_name: Vibepollo
       symbol_release_prefix: polo

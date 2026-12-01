@@ -70,7 +70,9 @@ namespace VibepolloInstaller {
           parsed.InternalInstallVirtualGamepad,
           parsed.InternalInstallUsbIpTransport,
           parsed.InternalInstallSaveLogs,
-          false);
+          false,
+          parsed.InternalInstallStereo3dAiModel,
+          parsed.InternalInstallStereo3dReshade);
         InstallerRunner.TryWriteInternalInstallResult(parsed.InternalInstallResultPath, internalInstall);
         return internalInstall.ExitCode;
       }
@@ -150,6 +152,7 @@ namespace VibepolloInstaller {
     private readonly Border _installVirtualDisplaySection;
     private readonly Border _installVirtualGamepadSection;
     private readonly Border _installUsbIpTransportSection;
+    private readonly Border _installStereo3dSection;
     private readonly TextBlock _installLocationTitleText;
     private readonly TextBlock _installLocationHintText;
     private readonly Grid _installPathGrid;
@@ -157,6 +160,8 @@ namespace VibepolloInstaller {
     private readonly ComboBox _virtualDisplayDriverComboBox;
     private readonly CheckBox _virtualGamepadDriverCheckBox;
     private readonly CheckBox _usbIpTransportCheckBox;
+    private readonly CheckBox _stereo3dAiModelCheckBox;
+    private readonly CheckBox _stereo3dReshadeCheckBox;
     private readonly CheckBox _virtualDisplayDriverCheckBox;
     private readonly InstallerDriverSelections _driverSelections;
     private readonly TextBlock _statusText;
@@ -201,6 +206,8 @@ namespace VibepolloInstaller {
     private readonly bool _showInstallVirtualDisplayOption;
     private readonly bool _showInstallVirtualGamepadOption;
     private readonly bool _showInstallUsbIpTransportOption;
+    private readonly bool _showInstallStereo3dAiModelOption;
+    private readonly bool _showInstallStereo3dReshadeOption;
     private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
     private const uint SWP_NOMOVE = 0x0002;
@@ -235,10 +242,18 @@ namespace VibepolloInstaller {
       _showInstallUsbIpTransportOption = !BuildFlavor.IsUninstallOnly
         && _payloadMsiInfo != null
         && _payloadMsiInfo.HasBundledUsbIpTransport;
+      _showInstallStereo3dAiModelOption = !BuildFlavor.IsUninstallOnly
+        && _payloadMsiInfo != null
+        && _payloadMsiInfo.HasBundledStereo3dAiModel;
+      _showInstallStereo3dReshadeOption = !BuildFlavor.IsUninstallOnly
+        && _payloadMsiInfo != null
+        && _payloadMsiInfo.HasBundledStereo3dReshade;
       var showInstallOptions = showInstallLocation
         || _showInstallVirtualDisplayOption
         || _showInstallVirtualGamepadOption
-        || _showInstallUsbIpTransportOption;
+        || _showInstallUsbIpTransportOption
+        || _showInstallStereo3dAiModelOption
+        || _showInstallStereo3dReshadeOption;
       var useCompactUpdateLayout = !BuildFlavor.IsUninstallOnly && _installedProduct != null && !showInstallOptions;
       var displayVersion = GetTargetVersionText();
       Title = (BuildFlavor.IsUninstallOnly ? "Vibepollo Uninstaller v" : "Vibepollo Installer v") + displayVersion;
@@ -773,6 +788,57 @@ namespace VibepolloInstaller {
         TextWrapping = TextWrapping.Wrap
       });
 
+      _installStereo3dSection = new Border {
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(16),
+        Margin = new Thickness(0, 0, 0, 10),
+        Background = new SolidColorBrush(Color.FromArgb(44, 99, 102, 241)),
+        BorderBrush = new SolidColorBrush(Color.FromArgb(112, 128, 133, 255)),
+        BorderThickness = new Thickness(1)
+      };
+      contentStack.Children.Add(_installStereo3dSection);
+      var stereo3dStack = new StackPanel {
+        Orientation = Orientation.Vertical
+      };
+      _installStereo3dSection.Child = stereo3dStack;
+      stereo3dStack.Children.Add(new TextBlock {
+        Text = "Stereo 3D components",
+        FontSize = 13,
+        FontWeight = FontWeights.SemiBold,
+        Foreground = new SolidColorBrush(Color.FromRgb(226, 235, 250)),
+        Margin = new Thickness(0, 0, 0, 6)
+      });
+      _stereo3dAiModelCheckBox = new CheckBox {
+        Content = new TextBlock {
+          Text = "Install Stereo 3D AI depth model (DPT-256 Vulkan ncnn, ~47 MB)",
+          TextWrapping = TextWrapping.Wrap
+        },
+        FontSize = 13,
+        Foreground = new SolidColorBrush(Color.FromRgb(232, 239, 253)),
+        IsChecked = _arguments.InstallStereo3dAiModelRequested,
+        Margin = new Thickness(0, 0, 0, 6),
+        ToolTip = "Installs the Depth-Anything-V2-Small ncnn model into assets\\models\\stereo3d for real-time AI 3D depth estimation."
+      };
+      stereo3dStack.Children.Add(_stereo3dAiModelCheckBox);
+      _stereo3dReshadeCheckBox = new CheckBox {
+        Content = new TextBlock {
+          Text = "Install ReShade SuperDepth3D bridge add-on and helper",
+          TextWrapping = TextWrapping.Wrap
+        },
+        FontSize = 13,
+        Foreground = new SolidColorBrush(Color.FromRgb(232, 239, 253)),
+        IsChecked = _arguments.InstallStereo3dReshadeRequested,
+        Margin = new Thickness(0, 0, 0, 6),
+        ToolTip = "Installs vibepollo_stereo3d (.addon64/.addon32) and install-reshade-addon.ps1 into plugins\\stereo3d-reshade for SuperDepth3D Native 3D sync."
+      };
+      stereo3dStack.Children.Add(_stereo3dReshadeCheckBox);
+      stereo3dStack.Children.Add(new TextBlock {
+        Text = "AI Depth powers Host AI 3D conversion on any game (RGB+D or SBS). The ReShade bridge syncs SuperDepth3D Native 3D controls from 3DS and VR clients.",
+        FontSize = 12,
+        Foreground = new SolidColorBrush(Color.FromRgb(190, 208, 236)),
+        TextWrapping = TextWrapping.Wrap
+      });
+
       var divider = new System.Windows.Shapes.Rectangle {
         Height = 1,
         Fill = new SolidColorBrush(Color.FromArgb(120, 88, 104, 124)),
@@ -1237,6 +1303,8 @@ namespace VibepolloInstaller {
         var installVirtualDisplayDriver = ShouldInstallVirtualDisplayDriver();
         var installVirtualGamepadDriver = ShouldInstallVirtualGamepadDriver();
         var installUsbIpTransport = ShouldInstallUsbIpTransport();
+        var installStereo3dAiModel = ShouldInstallStereo3dAiModel();
+        var installStereo3dReshade = ShouldInstallStereo3dReshade();
         _arguments.InstallDisplayDriversRequested = _virtualDisplayDriverCheckBox.IsChecked == true;
         InstallerRunner.ApplySelectedGamepadTrust(_arguments, _payloadMsiInfo, installVirtualGamepadDriver);
         return await Task.Run(() => InstallerRunner.RunInteractiveInstall(
@@ -1245,7 +1313,10 @@ namespace VibepolloInstaller {
           installVirtualDisplayDriver,
           installVirtualGamepadDriver,
           installUsbIpTransport,
-          false));
+          false,
+          true,
+          installStereo3dAiModel,
+          installStereo3dReshade));
       }, "Install", "Installing or updating Vibepollo...", "Vibepollo installation completed.");
     }
 
@@ -1259,6 +1330,14 @@ namespace VibepolloInstaller {
 
     private bool ShouldInstallUsbIpTransport() {
       return _showInstallUsbIpTransportOption && _usbIpTransportCheckBox.IsChecked == true;
+    }
+
+    private bool ShouldInstallStereo3dAiModel() {
+      return _showInstallStereo3dAiModelOption && _stereo3dAiModelCheckBox.IsChecked == true;
+    }
+
+    private bool ShouldInstallStereo3dReshade() {
+      return _showInstallStereo3dReshadeOption && _stereo3dReshadeCheckBox.IsChecked == true;
     }
 
     private async Task RunUninstallFlow() {
@@ -1674,12 +1753,15 @@ namespace VibepolloInstaller {
         _virtualDisplayDriverComboBox.IsEnabled = false;
         _virtualGamepadDriverCheckBox.IsEnabled = false;
         _usbIpTransportCheckBox.IsEnabled = false;
+        _stereo3dAiModelCheckBox.IsEnabled = false;
+        _stereo3dReshadeCheckBox.IsEnabled = false;
         _virtualDisplayDriverCheckBox.IsEnabled = false;
         _browseButton.IsEnabled = false;
         _installSection.Visibility = Visibility.Collapsed;
         _installVirtualDisplaySection.Visibility = Visibility.Collapsed;
         _installVirtualGamepadSection.Visibility = Visibility.Collapsed;
         _installUsbIpTransportSection.Visibility = Visibility.Collapsed;
+        _installStereo3dSection.Visibility = Visibility.Collapsed;
         _continueButton.Visibility = Visibility.Collapsed;
         _uninstallButton.Visibility = Visibility.Visible;
         _uninstallButton.IsEnabled = allowUninstall;
@@ -1689,6 +1771,7 @@ namespace VibepolloInstaller {
       var allowInstallInputs = !_isBusy;
       var hasInstalledProduct = _installedProduct != null;
       var showInstallLocation = !hasInstalledProduct;
+      var showInstallStereo3dSection = _showInstallStereo3dAiModelOption || _showInstallStereo3dReshadeOption;
       _installLocationTitleText.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
       _installLocationHintText.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
       _installPathGrid.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
@@ -1696,12 +1779,17 @@ namespace VibepolloInstaller {
       _virtualDisplayDriverComboBox.IsEnabled = allowInstallInputs && _showInstallVirtualDisplayOption;
       _virtualGamepadDriverCheckBox.IsEnabled = allowInstallInputs && _showInstallVirtualGamepadOption;
       _usbIpTransportCheckBox.IsEnabled = allowInstallInputs && _showInstallUsbIpTransportOption;
+      _stereo3dAiModelCheckBox.IsEnabled = allowInstallInputs && _showInstallStereo3dAiModelOption;
+      _stereo3dAiModelCheckBox.Visibility = _showInstallStereo3dAiModelOption ? Visibility.Visible : Visibility.Collapsed;
+      _stereo3dReshadeCheckBox.IsEnabled = allowInstallInputs && _showInstallStereo3dReshadeOption;
+      _stereo3dReshadeCheckBox.Visibility = _showInstallStereo3dReshadeOption ? Visibility.Visible : Visibility.Collapsed;
       _virtualDisplayDriverCheckBox.IsEnabled = allowInstallInputs && _showInstallVirtualDisplayOption;
       _browseButton.IsEnabled = allowInstallInputs && showInstallLocation;
       _installSection.Visibility = showInstallLocation ? Visibility.Visible : Visibility.Collapsed;
       _installVirtualDisplaySection.Visibility = _showInstallVirtualDisplayOption ? Visibility.Visible : Visibility.Collapsed;
       _installVirtualGamepadSection.Visibility = _showInstallVirtualGamepadOption ? Visibility.Visible : Visibility.Collapsed;
       _installUsbIpTransportSection.Visibility = _showInstallUsbIpTransportOption ? Visibility.Visible : Visibility.Collapsed;
+      _installStereo3dSection.Visibility = showInstallStereo3dSection ? Visibility.Visible : Visibility.Collapsed;
       _uninstallButton.Visibility = hasInstalledProduct ? Visibility.Visible : Visibility.Collapsed;
       _continueButton.Visibility = Visibility.Visible;
       _continueButton.Content = BuildInstallButtonLabel();
@@ -2278,6 +2366,8 @@ namespace VibepolloInstaller {
     private const string InternalInstallVirtualDisplayDriverToken = "--internal-install-virtual-display-driver";
     private const string InternalInstallVirtualGamepadDriverToken = "--internal-install-virtual-gamepad-driver";
     private const string InternalInstallUsbIpTransportToken = "--internal-install-usbip-transport";
+    private const string InternalInstallStereo3dAiModelToken = "--internal-install-stereo3d-ai-model";
+    private const string InternalInstallStereo3dReshadeToken = "--internal-install-stereo3d-reshade";
     private const string InternalInstallSaveLogsToken = "--internal-install-save-logs";
     private const string InternalInstallResultPathToken = "--internal-install-result-path";
     private const string InternalUninstallDeleteInstallDirToken = "--internal-uninstall-delete-install-dir";
@@ -2294,6 +2384,8 @@ namespace VibepolloInstaller {
     public bool InternalInstallVirtualDisplay { get; set; }
     public bool InternalInstallVirtualGamepad { get; set; }
     public bool InternalInstallUsbIpTransport { get; set; }
+    public bool InternalInstallStereo3dAiModel { get; set; }
+    public bool InternalInstallStereo3dReshade { get; set; }
     private bool _installDisplayDriversRequested = true;
     public bool InstallDisplayDriversRequested { get { return _installDisplayDriversRequested; } set { _installDisplayDriversRequested = value; } }
     public bool AllowLocalGamepadCertificateTrust { get; set; }
@@ -2315,8 +2407,26 @@ namespace VibepolloInstaller {
       }
     }
 
+    public bool InstallStereo3dAiModelRequested {
+      get {
+        return !string.Equals(ForwardedArguments.LastOrDefault(arg =>
+          arg.StartsWith("INSTALL_STEREO3D_AI_MODEL=", StringComparison.OrdinalIgnoreCase)),
+          "INSTALL_STEREO3D_AI_MODEL=0", StringComparison.OrdinalIgnoreCase);
+      }
+    }
+
+    public bool InstallStereo3dReshadeRequested {
+      get {
+        return !string.Equals(ForwardedArguments.LastOrDefault(arg =>
+          arg.StartsWith("INSTALL_STEREO3D_RESHADE=", StringComparison.OrdinalIgnoreCase)),
+          "INSTALL_STEREO3D_RESHADE=0", StringComparison.OrdinalIgnoreCase);
+      }
+    }
+
     public InstallerArguments() {
       InternalInstallVirtualDisplay = true;
+      InternalInstallStereo3dAiModel = true;
+      InternalInstallStereo3dReshade = true;
       ForwardedArguments = new List<string>();
     }
 
@@ -2365,6 +2475,14 @@ namespace VibepolloInstaller {
         }
         if (string.Equals(arg, InternalInstallUsbIpTransportToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
           parsed.InternalInstallUsbIpTransport = ParseBooleanToken(args[++index]);
+          continue;
+        }
+        if (string.Equals(arg, InternalInstallStereo3dAiModelToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
+          parsed.InternalInstallStereo3dAiModel = ParseBooleanToken(args[++index]);
+          continue;
+        }
+        if (string.Equals(arg, InternalInstallStereo3dReshadeToken, StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
+          parsed.InternalInstallStereo3dReshade = ParseBooleanToken(args[++index]);
           continue;
         }
         if (string.Equals(arg, "--internal-gamepad-certificate-trust", StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length) {
@@ -2466,6 +2584,8 @@ namespace VibepolloInstaller {
       Console.WriteLine("  INSTALL_VIRTUAL_GAMEPAD_DRIVER=0  Do not install the bundled Vibepollo virtual gamepad driver");
       Console.WriteLine("  INSTALL_USBIP_TRANSPORT=1  Install the optional signed USB/IP driver for DualSense USB waveform haptics");
       Console.WriteLine("                            Requires a compatible Moonlight client; shared driver is retained on uninstall");
+      Console.WriteLine("  INSTALL_STEREO3D_AI_MODEL=0  Skip installing the bundled Stereo 3D AI depth model");
+      Console.WriteLine("  INSTALL_STEREO3D_RESHADE=0   Skip installing the bundled ReShade SuperDepth3D bridge add-on");
       Console.WriteLine();
       Console.WriteLine("Examples:");
       Console.WriteLine("  VibepolloSetup.exe /qn");
@@ -2568,6 +2688,8 @@ namespace VibepolloInstaller {
       public bool SupportsTransactionalReplacement { get; set; }
       public bool HasBundledVirtualGamepadDriver { get; set; }
       public bool HasBundledUsbIpTransport { get; set; }
+      public bool HasBundledStereo3dAiModel { get; set; }
+      public bool HasBundledStereo3dReshade { get; set; }
       public bool HasLocalGamepadCertificate { get; set; }
       public string LocalGamepadCertificateThumbprint { get; set; }
       public string LocalGamepadCertificateSubject { get; set; }
@@ -2834,6 +2956,8 @@ namespace VibepolloInstaller {
         var transactionalReplacement = ReadMsiProperty(packageHandle, "VIBESHINE_TRANSACTIONAL_REPLACEMENT");
         var virtualGamepadDriverBundled = ReadMsiProperty(packageHandle, "VhfGamepadDriverBundled");
         var usbIpTransportBundled = ReadMsiProperty(packageHandle, "USBIP_TRANSPORT_BUNDLED");
+        var stereo3dAiModelBundled = ReadMsiProperty(packageHandle, "STEREO3D_AI_MODEL_BUNDLED");
+        var stereo3dReshadeBundled = ReadMsiProperty(packageHandle, "STEREO3D_RESHADE_BUNDLED");
         var localGamepadCertificateThumbprint = ReadMsiProperty(packageHandle, "LOCAL_GAMEPAD_CERTIFICATE_THUMBPRINT");
         var localGamepadPackage = ReadMsiProperty(packageHandle, "ALLOW_LOCAL_VIRTUAL_GAMEPAD_TEST_PACKAGE");
         if (string.IsNullOrWhiteSpace(productCode) && string.IsNullOrWhiteSpace(versionText) && string.IsNullOrWhiteSpace(upgradeCode)) {
@@ -2848,6 +2972,8 @@ namespace VibepolloInstaller {
           SupportsTransactionalReplacement = string.Equals(transactionalReplacement, "1", StringComparison.Ordinal),
           HasBundledVirtualGamepadDriver = string.Equals(virtualGamepadDriverBundled, "1", StringComparison.Ordinal),
           HasBundledUsbIpTransport = string.Equals(usbIpTransportBundled, "1", StringComparison.Ordinal),
+          HasBundledStereo3dAiModel = string.Equals(stereo3dAiModelBundled, "1", StringComparison.Ordinal),
+          HasBundledStereo3dReshade = string.Equals(stereo3dReshadeBundled, "1", StringComparison.Ordinal),
           HasLocalGamepadCertificate = string.Equals(localGamepadPackage, "1", StringComparison.Ordinal) && IsCertificateThumbprint(localGamepadCertificateThumbprint),
           LocalGamepadCertificateThumbprint = localGamepadCertificateThumbprint ?? string.Empty,
           LocalGamepadCertificateSubject = ReadMsiProperty(packageHandle, "LOCAL_GAMEPAD_CERTIFICATE_SUBJECT") ?? string.Empty,
@@ -3650,7 +3776,9 @@ namespace VibepolloInstaller {
       bool installVirtualGamepadDriver,
       bool installUsbIpTransport,
       bool saveInstallLogs,
-      bool allowSelfElevation = true) {
+      bool allowSelfElevation = true,
+      bool installStereo3dAiModel = true,
+      bool installStereo3dReshade = true) {
       if (allowSelfElevation && !IsProcessElevated()) {
         return RunElevatedBootstrapperInstall(
           arguments,
@@ -3658,7 +3786,9 @@ namespace VibepolloInstaller {
           installVirtualDisplayDriver,
           installVirtualGamepadDriver,
           installUsbIpTransport,
-          saveInstallLogs);
+          saveInstallLogs,
+          installStereo3dAiModel,
+          installStereo3dReshade);
       }
 
       SweepStaleInstallerRecoveryDirectories();
@@ -3767,7 +3897,10 @@ namespace VibepolloInstaller {
         installUsbIpTransport,
         saveInstallLogs,
         restartRequired,
-        "install", arguments);
+        "install",
+        arguments,
+        installStereo3dAiModel,
+        installStereo3dReshade);
 
       if (ShouldRetryInstallWithFreshPayload(arguments, msiPath, installResult)) {
         TryDeleteFile(msiPath);
@@ -3796,7 +3929,10 @@ namespace VibepolloInstaller {
           installUsbIpTransport,
           saveInstallLogs,
           restartRequired,
-          "install_recovery", arguments);
+          "install_recovery",
+          arguments,
+          installStereo3dAiModel,
+          installStereo3dReshade);
         msiPath = refreshedMsiPath;
         if (!installResult.Succeeded && !string.IsNullOrWhiteSpace(initialLogPath)) {
           installResult.Message += " Initial attempt log: " + initialLogPath;
@@ -3827,7 +3963,10 @@ namespace VibepolloInstaller {
           installUsbIpTransport,
           saveInstallLogs,
           restartRequired,
-          "install_firewall_cleanup_recovery", arguments);
+          "install_firewall_cleanup_recovery",
+          arguments,
+          installStereo3dAiModel,
+          installStereo3dReshade);
         if (!installResult.Succeeded && !string.IsNullOrWhiteSpace(initialLogPath)) {
           installResult.Message += " Initial attempt log: " + initialLogPath;
         }
@@ -3850,7 +3989,10 @@ namespace VibepolloInstaller {
             installUsbIpTransport,
             saveInstallLogs,
             restartRequired,
-            "install_registration_recovery", arguments);
+            "install_registration_recovery",
+            arguments,
+            installStereo3dAiModel,
+            installStereo3dReshade);
           if (!installResult.Succeeded && !string.IsNullOrWhiteSpace(initialLogPath)) {
             installResult.Message += " Initial attempt log: " + initialLogPath;
           }
@@ -3896,7 +4038,10 @@ namespace VibepolloInstaller {
       bool installUsbIpTransport,
       bool saveInstallLogs,
       bool competingProductsRequireRestart,
-      string logPhase, InstallerArguments arguments = null) {
+      string logPhase,
+      InstallerArguments arguments = null,
+      bool installStereo3dAiModel = true,
+      bool installStereo3dReshade = true) {
       var logPath = BuildLogPath(logPhase);
       var args = new List<string> {
         "/i",
@@ -3907,6 +4052,8 @@ namespace VibepolloInstaller {
         logPath,
         CreatePropertyArgument("INSTALL_ROOT", installDirectory),
         "INSTALL_USBIP_TRANSPORT=" + (installUsbIpTransport ? "1" : "0"),
+        "INSTALL_STEREO3D_AI_MODEL=" + (installStereo3dAiModel ? "1" : "0"),
+        "INSTALL_STEREO3D_RESHADE=" + (installStereo3dReshade ? "1" : "0"),
         "SKIP_REMOVE_CONFLICTING_PRODUCTS=1",
         "REBOOT=ReallySuppress",
         "SUPPRESSMSGBOXES=1"
@@ -8081,7 +8228,9 @@ namespace VibepolloInstaller {
       bool installVirtualDisplayDriver,
       bool installVirtualGamepadDriver,
       bool installUsbIpTransport,
-      bool saveInstallLogs) {
+      bool saveInstallLogs,
+      bool installStereo3dAiModel = true,
+      bool installStereo3dReshade = true) {
       string normalizedMsiOverride = null;
       if (!string.IsNullOrWhiteSpace(arguments.MsiPathOverride)) {
         try {
@@ -8107,6 +8256,10 @@ namespace VibepolloInstaller {
         installVirtualGamepadDriver ? "1" : "0",
         "--internal-install-usbip-transport",
         installUsbIpTransport ? "1" : "0",
+        InternalInstallStereo3dAiModelToken,
+        installStereo3dAiModel ? "1" : "0",
+        InternalInstallStereo3dReshadeToken,
+        installStereo3dReshade ? "1" : "0",
         "--internal-gamepad-certificate-trust",
         arguments.AllowLocalGamepadCertificateTrust && installVirtualGamepadDriver ? "1" : "0",
         "--internal-gamepad-consent-thumbprint",

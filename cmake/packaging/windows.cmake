@@ -2,6 +2,7 @@
 include("${CMAKE_SOURCE_DIR}/cmake/packaging/windows_virtual_display_contract.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/packaging/windows_virtual_gamepad_contract.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/packaging/windows_usbip_contract.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/packaging/windows_stereo3d_contract.cmake")
 
 install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/windows/dualsense_usbip_NOTICES.txt"
@@ -525,6 +526,61 @@ endif()
             DESTINATION "${SUNSHINE_USBIP_DRIVER_DESTINATION}" COMPONENT usbip_transport)
 endif()
 
+# Optional Stereo 3D companion payloads (AI depth model + ReShade SuperDepth3D bridge addon).
+set(SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED 0)
+if(SUNSHINE_BUNDLE_STEREO3D_AI_MODEL)
+    set(SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED 1)
+    set(SUNSHINE_STEREO3D_AI_MODEL_DIR "${CMAKE_BINARY_DIR}/stereo3d-ai-model-${SUNSHINE_STEREO3D_MODEL_RELEASE_TAG}")
+    set(_stereo3d_ai_model_stage_code [=[
+execute_process(
+    COMMAND powershell -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass
+            -File "@CMAKE_SOURCE_DIR@/scripts/download_stereo3d_components.ps1"
+            -Component ai-model
+            -OutDir "@SUNSHINE_STEREO3D_AI_MODEL_DIR@"
+    RESULT_VARIABLE _stereo3d_ai_model_stage_result
+)
+if(NOT _stereo3d_ai_model_stage_result EQUAL 0)
+    message(FATAL_ERROR "Failed to stage and verify the pinned Stereo 3D AI depth model.")
+endif()
+]=])
+    string(CONFIGURE "${_stereo3d_ai_model_stage_code}" _stereo3d_ai_model_stage_code @ONLY)
+    install(CODE "${_stereo3d_ai_model_stage_code}" COMPONENT stereo3d_ai_model)
+    unset(_stereo3d_ai_model_stage_code)
+    foreach(_stereo3d_model_file IN LISTS SUNSHINE_STEREO3D_MODEL_FILES)
+        install(FILES "${SUNSHINE_STEREO3D_AI_MODEL_DIR}/${_stereo3d_model_file}"
+                DESTINATION "${SUNSHINE_STEREO3D_MODEL_DESTINATION}" COMPONENT stereo3d_ai_model)
+    endforeach()
+    unset(_stereo3d_model_file)
+endif()
+
+set(SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED 0)
+if(SUNSHINE_BUNDLE_STEREO3D_RESHADE)
+    set(SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED 1)
+    set(SUNSHINE_STEREO3D_RESHADE_DIR "${CMAKE_BINARY_DIR}/stereo3d-reshade-${SUNSHINE_STEREO3D_RESHADE_RELEASE_TAG}")
+    set(_stereo3d_reshade_stage_code [=[
+execute_process(
+    COMMAND powershell -NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass
+            -File "@CMAKE_SOURCE_DIR@/scripts/download_stereo3d_components.ps1"
+            -Component reshade
+            -OutDir "@SUNSHINE_STEREO3D_RESHADE_DIR@"
+    RESULT_VARIABLE _stereo3d_reshade_stage_result
+)
+if(NOT _stereo3d_reshade_stage_result EQUAL 0)
+    message(FATAL_ERROR "Failed to stage and verify the pinned ReShade Stereo 3D bridge add-on.")
+endif()
+]=])
+    string(CONFIGURE "${_stereo3d_reshade_stage_code}" _stereo3d_reshade_stage_code @ONLY)
+    install(CODE "${_stereo3d_reshade_stage_code}" COMPONENT stereo3d_reshade)
+    unset(_stereo3d_reshade_stage_code)
+    foreach(_stereo3d_reshade_file IN LISTS SUNSHINE_STEREO3D_RESHADE_FILES)
+        install(FILES "${SUNSHINE_STEREO3D_RESHADE_DIR}/${_stereo3d_reshade_file}"
+                DESTINATION "${SUNSHINE_STEREO3D_RESHADE_DESTINATION}" COMPONENT stereo3d_reshade)
+    endforeach()
+    unset(_stereo3d_reshade_file)
+    install(FILES "${CMAKE_SOURCE_DIR}/packaging/windows/stereo3d/install-reshade-addon.ps1"
+            DESTINATION "${SUNSHINE_STEREO3D_RESHADE_DESTINATION}" COMPONENT stereo3d_reshade)
+endif()
+
 # Mandatory scripts
 install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-setup.ps1"
         DESTINATION "scripts"
@@ -631,6 +687,23 @@ if(SUNSHINE_BUNDLE_USBIP_TRANSPORT)
     set(CPACK_COMPONENT_USBIP_TRANSPORT_GROUP "Drivers")
     # Required files in the MSI; driver installation remains an explicit opt-in.
     set(CPACK_COMPONENT_USBIP_TRANSPORT_REQUIRED true)
+endif()
+
+if(SUNSHINE_BUNDLE_STEREO3D_AI_MODEL OR SUNSHINE_BUNDLE_STEREO3D_RESHADE)
+    set(CPACK_COMPONENT_GROUP_STEREO3D_DISPLAY_NAME "Stereo 3D")
+    set(CPACK_COMPONENT_GROUP_STEREO3D_DESCRIPTION "Optional Stereo 3D AI depth model and ReShade SuperDepth3D bridge components.")
+endif()
+if(SUNSHINE_BUNDLE_STEREO3D_AI_MODEL)
+    set(CPACK_COMPONENT_STEREO3D_AI_MODEL_DISPLAY_NAME "Stereo 3D AI Depth Model")
+    set(CPACK_COMPONENT_STEREO3D_AI_MODEL_DESCRIPTION
+        "Depth-Anything-V2-Small ncnn model (dpt256) for GPU Vulkan depth estimation.")
+    set(CPACK_COMPONENT_STEREO3D_AI_MODEL_GROUP "Stereo3D")
+endif()
+if(SUNSHINE_BUNDLE_STEREO3D_RESHADE)
+    set(CPACK_COMPONENT_STEREO3D_RESHADE_DISPLAY_NAME "ReShade SuperDepth3D Bridge")
+    set(CPACK_COMPONENT_STEREO3D_RESHADE_DESCRIPTION
+        "ReShade add-on (.addon64/.addon32) and game install helper for SuperDepth3D Native 3D sync.")
+    set(CPACK_COMPONENT_STEREO3D_RESHADE_GROUP "Stereo3D")
 endif()
 
 # audio tool

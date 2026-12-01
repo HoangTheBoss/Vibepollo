@@ -105,10 +105,18 @@ endif()
 if(NOT DEFINED SUNSHINE_USBIP_WIX_BUNDLED)
   set(SUNSHINE_USBIP_WIX_BUNDLED 0)
 endif()
+if(NOT DEFINED SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED)
+  set(SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED 0)
+endif()
+if(NOT DEFINED SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED)
+  set(SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED 0)
+endif()
 list(APPEND CPACK_WIX_CANDLE_EXTRA_FLAGS
   "-dVhfGamepadDriverBundled=${SUNSHINE_VHF_GAMEPAD_WIX_BUNDLED}"
   "-dVhfGamepadAllowLocalTest=${SUNSHINE_VHF_GAMEPAD_WIX_ALLOW_LOCAL_TEST}"
   "-dUsbIpTransportBundled=${SUNSHINE_USBIP_WIX_BUNDLED}"
+  "-dStereo3dAiModelBundled=${SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED}"
+  "-dStereo3dReshadeBundled=${SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED}"
 )
 
 
@@ -231,6 +239,25 @@ message(STATUS "CPACK_WIX_PRODUCT_VERSION = ${CPACK_WIX_PRODUCT_VERSION} (from $
 
 # Merge our custom actions and sequencing directly into the generated Product
 set(CPACK_WIX_PATCH_FILE "${CMAKE_SOURCE_DIR}/packaging/windows/wix/patch_custom_actions.wxs")
+if((SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED OR SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED) AND NOT "${CMAKE_BINARY_DIR}" STREQUAL "")
+  set(_stereo3d_patch_xml "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CPackWiXPatch>\n")
+  if(SUNSHINE_STEREO3D_AI_MODEL_WIX_BUNDLED)
+    string(APPEND _stereo3d_patch_xml
+      "  <CPackWiXFragment Id=\"CM_C_stereo3d_ai_model\">\n"
+      "    <Condition Level=\"0\">INSTALL_STEREO3D_AI_MODEL = \"0\"</Condition>\n"
+      "  </CPackWiXFragment>\n")
+  endif()
+  if(SUNSHINE_STEREO3D_RESHADE_WIX_BUNDLED)
+    string(APPEND _stereo3d_patch_xml
+      "  <CPackWiXFragment Id=\"CM_C_stereo3d_reshade\">\n"
+      "    <Condition Level=\"0\">INSTALL_STEREO3D_RESHADE = \"0\"</Condition>\n"
+      "  </CPackWiXFragment>\n")
+  endif()
+  string(APPEND _stereo3d_patch_xml "</CPackWiXPatch>\n")
+  file(WRITE "${CMAKE_BINARY_DIR}/stereo3d_wix_patch.xml" "${_stereo3d_patch_xml}")
+  list(APPEND CPACK_WIX_PATCH_FILE "${CMAKE_BINARY_DIR}/stereo3d_wix_patch.xml")
+  unset(_stereo3d_patch_xml)
+endif()
 
 # Optional: increase light diagnostics
 # set(CPACK_WIX_LIGHT_EXTRA_FLAGS "-dcl:high")
