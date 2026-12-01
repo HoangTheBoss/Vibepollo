@@ -41,7 +41,7 @@ $AssetsByComponent = @{
         @{
             Name = 'stereo3d_bridge_cli.py'
             Url = 'https://github.com/HoangTheBoss/reshade-vibepollo-stereo3d/releases/download/v0.1.0-stereo3d/stereo3d_bridge_cli.py'
-            Sha256 = 'b295b1baa69b35d7376eee2a5b6f7552256d643d5e9125e788f1b788a9ef0da'
+            Sha256 = 'b295b1baa69b35d7376eee2a5b6f7552256d643d5e9125e7887f1b788a9ef0da'
         },
         @{
             Name = 'README.md'
