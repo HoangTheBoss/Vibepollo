@@ -941,25 +941,37 @@ jobs:
         run: |
           python .github/scripts/validate_windows_portable.py --repository . --build build --product $env:PORTABLE_PRODUCT --version $env:BUILD_VERSION --output ci-portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python - <<'PY'
-          import pathlib, zipfile
-          zips = list(pathlib.Path("ci-portable").glob("*-portable.zip"))
-          assert len(zips) == 1, zips
-          required = [
-              "assets/models/stereo3d/dpt256.param",
-              "assets/models/stereo3d/dpt256.bin",
-              "assets/shaders/directx/stereo3d_downscale_ps.hlsl",
-              "assets/shaders/directx/stereo3d_compose_ps.hlsl",
-              "plugins/stereo3d-reshade/vibepollo_stereo3d.addon64",
-              "plugins/stereo3d-reshade/vibepollo_stereo3d.addon32",
-              "plugins/stereo3d-reshade/install-reshade-addon.ps1",
-          ]
-          with zipfile.ZipFile(zips[0]) as zf:
-              by_suffix = {info.filename.split("/", 1)[1]: info.file_size for info in zf.infolist() if "/" in info.filename and not info.is_dir()}
-          for rel in required:
-              assert by_suffix.get(rel, 0) > 0, f"Missing or empty Stereo 3D portable asset: {rel}"
-          print(f"Verified {len(required)} Stereo 3D assets in {zips[0].name}")
-          PY
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $portableZips = @(Get-ChildItem -LiteralPath 'ci-portable' -Filter '*-portable.zip' -File)
+          if ($portableZips.Count -ne 1) { throw "Expected 1 portable ZIP, found $($portableZips.Count)" }
+          $requiredStereo = @(
+            'assets/models/stereo3d/dpt256.param',
+            'assets/models/stereo3d/dpt256.bin',
+            'assets/shaders/directx/stereo3d_downscale_ps.hlsl',
+            'assets/shaders/directx/stereo3d_compose_ps.hlsl',
+            'plugins/stereo3d-reshade/vibepollo_stereo3d.addon64',
+            'plugins/stereo3d-reshade/vibepollo_stereo3d.addon32',
+            'plugins/stereo3d-reshade/install-reshade-addon.ps1'
+          )
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($portableZips[0].FullName)
+          try {
+            $sizes = @{}
+            foreach ($entry in $zip.Entries) {
+              $norm = $entry.FullName.Replace('\', '/')
+              $slash = $norm.IndexOf('/')
+              if ($slash -ge 0 -and -not $norm.EndsWith('/')) {
+                $sizes[$norm.Substring($slash + 1)] = $entry.Length
+              }
+            }
+            foreach ($rel in $requiredStereo) {
+              if (-not $sizes.ContainsKey($rel) -or $sizes[$rel] -le 0) {
+                throw "Missing or empty Stereo 3D portable asset: $rel"
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "Verified $($requiredStereo.Count) Stereo 3D assets in $($portableZips[0].Name)"
 
       - name: Upload Windows portable ZIP (CI only)
         if: github.event_name != 'pull_request' && inputs.release_version != '' && !startsWith(inputs.release_version, '0.0.0') && !startsWith(inputs.release_version, 'v0.0.0')
@@ -1090,25 +1102,42 @@ jobs:
           }
           $msiInstaller = New-Object -ComObject WindowsInstaller.Installer
           $msiDb = $msiInstaller.OpenDatabase($msiPath, 0)
-          foreach ($propName in @('STEREO3D_AI_MODEL_BUNDLED', 'INSTALL_STEREO3D_AI_MODEL', 'STEREO3D_RESHADE_BUNDLED', 'INSTALL_STEREO3D_RESHADE')) {
-            $v = $msiDb.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$propName'")
-            $v.Execute()
-            $r = $v.Fetch()
-            $val = if ($null -ne $r) { $r.StringData(1) } else { $null }
-            $v.Close()
-            if ($val -cne '1') {
-              throw "Unsigned MSI must set $propName='1' (got '$val')."
+          try {
+            foreach ($propName in @('STEREO3D_AI_MODEL_BUNDLED', 'INSTALL_STEREO3D_AI_MODEL', 'STEREO3D_RESHADE_BUNDLED', 'INSTALL_STEREO3D_RESHADE')) {
+              $v = $msiDb.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$propName'")
+              $r = $null
+              try {
+                $v.Execute()
+                $r = $v.Fetch()
+                $val = if ($null -ne $r) { $r.StringData(1) } else { $null }
+                if ($val -cne '1') {
+                  throw "Unsigned MSI must set $propName='1' (got '$val')."
+                }
+              } finally {
+                if ($null -ne $r) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($r) }
+                $v.Close()
+                [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($v)
+              }
             }
-          }
-          foreach ($featureId in @('CM_C_stereo3d_ai_model', 'CM_C_stereo3d_reshade')) {
-            $v = $msiDb.OpenView("SELECT ``Level`` FROM ``Condition`` WHERE ``Feature_``='$featureId'")
-            $v.Execute()
-            $r = $v.Fetch()
-            $lvl = if ($null -ne $r) { $r.IntegerData(1) } else { $null }
-            $v.Close()
-            if ($lvl -ne 0) {
-              throw "Unsigned MSI Condition table missing Level=0 opt-out row for Feature '$featureId'."
+            foreach ($featureId in @('CM_C_stereo3d_ai_model', 'CM_C_stereo3d_reshade')) {
+              $v = $msiDb.OpenView("SELECT ``Level`` FROM ``Condition`` WHERE ``Feature_``='$featureId'")
+              $r = $null
+              try {
+                $v.Execute()
+                $r = $v.Fetch()
+                $lvl = if ($null -ne $r) { $r.StringData(1) } else { $null }
+                if ($lvl -cne '0') {
+                  throw "Unsigned MSI Condition table missing Level=0 opt-out row for Feature '$featureId' (got '$lvl')."
+                }
+              } finally {
+                if ($null -ne $r) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($r) }
+                $v.Close()
+                [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($v)
+              }
             }
+          } finally {
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($msiDb)
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($msiInstaller)
           }
           Write-Host 'Verified Stereo 3D payloads, properties, and optional MSI feature conditions.'
 
