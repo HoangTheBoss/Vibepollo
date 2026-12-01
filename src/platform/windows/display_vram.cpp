@@ -42,6 +42,10 @@ extern "C" {
 #include "src/nvenc/nvenc_utils.h"
 #include "src/video.h"
 #include "utf_utils.h"
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  #include <stereo3d/stereo_depth.hpp>
+  #include "src/stereo3d_control.h"
+#endif
 
 #include <AMF/core/Factory.h>
 #include <boost/algorithm/string/predicate.hpp>
@@ -89,10 +93,68 @@ namespace platf::dxgi {
     return buf_t {buf_p};
   }
 
+  template<class T>
+  buf_t make_dynamic_buffer(device_t::pointer device) {
+    static_assert(sizeof(T) % 16 == 0, "Buffer needs to be aligned on a 16-byte alignment");
+
+    D3D11_BUFFER_DESC buffer_desc {};
+    buffer_desc.ByteWidth = sizeof(T);
+    buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
+    buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    buf_t::pointer buf_p = nullptr;
+    auto status = device->CreateBuffer(&buffer_desc, nullptr, &buf_p);
+    if (status) {
+      BOOST_LOG(error) << "Failed to create dynamic buffer: [0x"sv << util::hex(status).to_string_view() << ']';
+      return nullptr;
+    }
+
+    return buf_t {buf_p};
+  }
+
+  template<class T>
+  bool update_dynamic_buffer(ID3D11DeviceContext *ctx, ID3D11Buffer *buf, const T &t) {
+    if (!ctx || !buf) {
+      return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped {};
+    if (FAILED(ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      return false;
+    }
+    std::memcpy(mapped.pData, &t, sizeof(T));
+    ctx->Unmap(buf, 0);
+    return true;
+  }
+
   struct alignas(16) sdr_to_pq_params_t {
     float sdr_white_nits;
     float padding[3];
   };
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  struct alignas(16) stereo3d_downscale_params_t {
+    int is_fp16;
+    int padding[3];
+  };
+  static_assert(sizeof(stereo3d_downscale_params_t) % 16 == 0);
+
+  struct alignas(16) stereo3d_compose_params_t {
+    int stereo_mode;
+    float separation;
+    float convergence;
+    float hud_plane_depth;
+    float guided_eps;
+    float src_texel_x;
+    float src_texel_y;
+    float half_dst_step_x;
+    float half_dst_step_y;
+    int is_fp16_input;
+    int rotate_steps;
+    int output_sdr_tonemap;
+  };
+  static_assert(sizeof(stereo3d_compose_params_t) == 48);
+#endif
 
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
   struct alignas(16) truehdr_peak_params_t {
@@ -165,6 +227,11 @@ namespace platf::dxgi {
   blob_t cursor_ps_hlsl;
   blob_t cursor_ps_normalize_white_hlsl;
   blob_t cursor_vs_hlsl;
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+  blob_t stereo3d_downscale_ps_hlsl;
+  blob_t stereo3d_compose_ps_hlsl;
+#endif
 
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
   blob_t convert_yuv420_packed_uv_type0_ps_truehdr_peak_hlsl;
@@ -475,6 +542,18 @@ namespace platf::dxgi {
 
   class d3d_base_encode_device final {
   public:
+    ~d3d_base_encode_device() {
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo_depth_engine) {
+        stereo_depth_engine->shutdown();
+      }
+#endif
+    }
+
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) {
+      stereo_cfg = cfg;
+    }
+
     void enable_dynamic_output_textures() {
       dynamic_output_textures = true;
     }
@@ -585,6 +664,7 @@ namespace platf::dxgi {
           return false;
         }
 
+        device_ctx->VSSetConstantBuffers(1, 1, &display_rotation_cb);
         draw(black_texture_for_clear_srv, out_Y_or_YUV_viewports_for_clear, out_UV_viewport_for_clear, DXGI_FORMAT_B8G8R8A8_UNORM, false, false);
         rtvs_cleared = true;
         if (dynamic_output_textures && output_texture) {
@@ -874,6 +954,33 @@ namespace platf::dxgi {
       } else {
         truehdr_live_readback_request.reset();
       }
+#endif
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      shader_res_t *stereo_composed_input_res = nullptr;
+      bool stereo_composed = false;
+      if (stereo_ai_enabled) {
+        DXGI_FORMAT composed_format = DXGI_FORMAT_UNKNOWN;
+        if (run_stereo_depth_pass(*encode_input_res, encode_input_format, stereo_composed_input_res, composed_format) &&
+            stereo_composed_input_res) {
+          const bool is_sbs = (stereo_cfg.mode == 3 || stereo_cfg.mode == 4);
+          encode_input_res = stereo_composed_input_res;
+          encode_input_format = composed_format;
+          if (!is_sbs || composed_format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            encode_input_truehdr_peak_expand = false;
+          }
+          if (!is_sbs) {
+            encode_input_sdr_to_pq = false;
+          }
+          stereo_composed = true;
+        }
+      }
+      if (stereo_composed) {
+        device_ctx->VSSetConstantBuffers(1, 1, &zero_rotation_cb);
+      } else {
+        device_ctx->VSSetConstantBuffers(1, 1, &display_rotation_cb);
+      }
+#else
+      device_ctx->VSSetConstantBuffers(1, 1, &display_rotation_cb);
 #endif
       draw(
         *encode_input_res,
@@ -1219,7 +1326,14 @@ namespace platf::dxgi {
         BOOST_LOG(error) << "Missing source display geometry for D3D11 encoder initialization";
         return -1;
       }
-      const bool downscaling = display_width > width || display_height > height;
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      reset_stereo_resources();
+      const bool stereo_ai = stereo_cfg.mode >= 1 && stereo_cfg.mode <= 4;
+#else
+      const bool stereo_ai = false;
+#endif
+      const bool stereo_native_half = stereo_cfg.mode == 5;
+      const bool downscaling = (!stereo_ai) && (display_width > width || display_height > height);
       const bool target_hdr = ::video::colorspace_is_hdr(colorspace);
 
       switch (format) {
@@ -1339,9 +1453,10 @@ namespace platf::dxgi {
       float in_width = display_width;
       float in_height = display_height;
 
-      // Ensure aspect ratio is maintained
-      auto scalar = std::fminf(out_width / in_width, out_height / in_height);
-      auto out_width_f = in_width * scalar;
+      // Ensure aspect ratio is maintained (per half-frame when packing stereo).
+      const float stereo_w_mult = ((stereo_ai && stereo_cfg.mode != 3) || stereo_native_half) ? 2.0f : 1.0f;
+      auto scalar = std::fminf((out_width / stereo_w_mult) / in_width, out_height / in_height);
+      auto out_width_f = in_width * scalar * stereo_w_mult;
       auto out_height_f = in_height * scalar;
 
       // result is always positive
@@ -1372,16 +1487,91 @@ namespace platf::dxgi {
       }
       device_ctx->VSSetConstantBuffers(0, 1, &subsample_offset);
 
+      const int32_t rotation_modifier = display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED ? 0 : display_rotation - 1;
       {
-        int32_t rotation_modifier = display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED ? 0 : display_rotation - 1;
         int32_t rotation_data[16 / sizeof(int32_t)] {-rotation_modifier};  // aligned to 16-byte
-        auto rotation = make_buffer(device.get(), rotation_data);
-        if (!rotation) {
+        int32_t zero_rotation_data[16 / sizeof(int32_t)] {0};
+        display_rotation_cb = make_buffer(device.get(), rotation_data);
+        zero_rotation_cb = make_buffer(device.get(), zero_rotation_data);
+        if (!display_rotation_cb || !zero_rotation_cb) {
           BOOST_LOG(error) << "Failed to create display rotation vertex constant buffer";
           return -1;
         }
-        device_ctx->VSSetConstantBuffers(1, 1, &rotation);
+        device_ctx->VSSetConstantBuffers(1, 1, &display_rotation_cb);
       }
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo_ai) {
+        create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, stereo_fullscreen_vs);
+        create_pixel_shader_helper(stereo3d_downscale_ps_hlsl, stereo_downscale_ps);
+        create_pixel_shader_helper(stereo3d_compose_ps_hlsl, stereo_compose_ps);
+
+        stereo_downscale_cb = make_dynamic_buffer<stereo3d_downscale_params_t>(device.get());
+        stereo_compose_cb = make_dynamic_buffer<stereo3d_compose_params_t>(device.get());
+        if (!stereo_downscale_cb || !stereo_compose_cb) {
+          return -1;
+        }
+
+        const std::uint8_t neutral_rg[2] {128, 0};
+        D3D11_TEXTURE2D_DESC depth_desc {};
+        depth_desc.Width = 1;
+        depth_desc.Height = 1;
+        depth_desc.MipLevels = 1;
+        depth_desc.ArraySize = 1;
+        depth_desc.Format = DXGI_FORMAT_R8G8_UNORM;
+        depth_desc.SampleDesc.Count = 1;
+        depth_desc.Usage = D3D11_USAGE_DEFAULT;
+        depth_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA depth_init {neutral_rg, 2, 0};
+        if (FAILED(status = device->CreateTexture2D(&depth_desc, &depth_init, &stereo_depth_tex)) ||
+            FAILED(status = device->CreateShaderResourceView(stereo_depth_tex.get(), nullptr, &stereo_depth_srv))) {
+          BOOST_LOG(error) << "Stereo3D: failed to create neutral D3D11 depth texture: " << util::log_hex(status);
+          return -1;
+        }
+        stereo_uploaded_depth_w = 1;
+        stereo_uploaded_depth_h = 1;
+
+        const float rb_scale = std::min(1.0f, 256.0f / static_cast<float>(std::max(display_width, display_height)));
+        stereo_rb_w = std::max(16, static_cast<int>(std::lround(display_width * rb_scale)));
+        stereo_rb_h = std::max(16, static_cast<int>(std::lround(display_height * rb_scale)));
+
+        D3D11_TEXTURE2D_DESC ds_desc {};
+        ds_desc.Width = static_cast<UINT>(stereo_rb_w);
+        ds_desc.Height = static_cast<UINT>(stereo_rb_h);
+        ds_desc.MipLevels = 1;
+        ds_desc.ArraySize = 1;
+        ds_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ds_desc.SampleDesc.Count = 1;
+        ds_desc.Usage = D3D11_USAGE_DEFAULT;
+        ds_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(status = device->CreateTexture2D(&ds_desc, nullptr, &stereo_downscale_tex)) ||
+            FAILED(status = device->CreateRenderTargetView(stereo_downscale_tex.get(), nullptr, &stereo_downscale_rtv))) {
+          BOOST_LOG(error) << "Stereo3D: failed to create downscale target: " << util::log_hex(status);
+          return -1;
+        }
+
+        D3D11_TEXTURE2D_DESC st_desc = ds_desc;
+        st_desc.Usage = D3D11_USAGE_STAGING;
+        st_desc.BindFlags = 0;
+        st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < 2; ++i) {
+          if (FAILED(status = device->CreateTexture2D(&st_desc, nullptr, &stereo_readback_staging[i]))) {
+            BOOST_LOG(error) << "Stereo3D: failed to create readback staging texture: " << util::log_hex(status);
+            return -1;
+          }
+        }
+
+        stereo_src_w = display_width;
+        stereo_src_h = display_height;
+        stereo_active_w = std::clamp(static_cast<int>(std::lround(out_width_f)), 2, out_width);
+        stereo_active_h = std::clamp(static_cast<int>(std::lround(out_height_f)), 2, out_height);
+        stereo_rotate_steps = -rotation_modifier;
+        stereo_ai_enabled = true;
+        BOOST_LOG(info) << "Stereo3D: D3D11 GPU conversion enabled mode=" << stereo_cfg.mode
+                        << " readback=" << stereo_rb_w << 'x' << stereo_rb_h
+                        << " active_out=" << stereo_active_w << 'x' << stereo_active_h;
+      }
+#endif
 
       output_y_or_yuv_rtv_format = DXGI_FORMAT_UNKNOWN;
       output_uv_rtv_format = DXGI_FORMAT_UNKNOWN;
@@ -1895,9 +2085,336 @@ namespace platf::dxgi {
     int detached_display_height = 0;
     DXGI_MODE_ROTATION detached_display_rotation = DXGI_MODE_ROTATION_UNSPECIFIED;
 
+    void reset_stereo_resources() {
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+      if (stereo_depth_engine) {
+        stereo_depth_engine->shutdown();
+        stereo_depth_engine.reset();
+      }
+      stereo_depth_engine_init_attempted = false;
+      stereo_ai_enabled = false;
+      stereo_live_gen = 0;
+      stereo_src_w = 0;
+      stereo_src_h = 0;
+      stereo_rb_w = 0;
+      stereo_rb_h = 0;
+      stereo_active_w = 0;
+      stereo_active_h = 0;
+      stereo_rotate_steps = 0;
+      stereo_uploaded_depth_w = 0;
+      stereo_uploaded_depth_h = 0;
+      stereo_readback_pending_idx = -1;
+      stereo_readback_write_idx = 0;
+      stereo_latest_rg8 = {};
+      stereo_composed_format = DXGI_FORMAT_UNKNOWN;
+      stereo_composed_srv.reset();
+      stereo_composed_rtv.reset();
+      stereo_composed_tex.reset();
+      stereo_readback_staging[0].reset();
+      stereo_readback_staging[1].reset();
+      stereo_downscale_rtv.reset();
+      stereo_downscale_tex.reset();
+      stereo_depth_srv.reset();
+      stereo_depth_tex.reset();
+      stereo_compose_cb.reset();
+      stereo_downscale_cb.reset();
+      stereo_compose_ps.reset();
+      stereo_downscale_ps.reset();
+      stereo_fullscreen_vs.reset();
+#endif
+    }
+
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    bool ensure_stereo_composed_target(DXGI_FORMAT fmt) {
+      if (stereo_composed_tex && stereo_composed_rtv && stereo_composed_srv &&
+          stereo_composed_format == fmt) {
+        return true;
+      }
+
+      stereo_composed_srv.reset();
+      stereo_composed_rtv.reset();
+      stereo_composed_tex.reset();
+      stereo_composed_format = DXGI_FORMAT_UNKNOWN;
+
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = static_cast<UINT>(stereo_active_w);
+      desc.Height = static_cast<UINT>(stereo_active_h);
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = fmt;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+      HRESULT hr = device->CreateTexture2D(&desc, nullptr, &stereo_composed_tex);
+      if (FAILED(hr)) {
+        BOOST_LOG(error) << "Stereo3D: failed to create composed D3D11 target: " << util::log_hex(hr);
+        return false;
+      }
+      hr = device->CreateRenderTargetView(stereo_composed_tex.get(), nullptr, &stereo_composed_rtv);
+      if (FAILED(hr)) {
+        BOOST_LOG(error) << "Stereo3D: failed to create composed RTV: " << util::log_hex(hr);
+        stereo_composed_tex.reset();
+        return false;
+      }
+      hr = device->CreateShaderResourceView(stereo_composed_tex.get(), nullptr, &stereo_composed_srv);
+      if (FAILED(hr)) {
+        BOOST_LOG(error) << "Stereo3D: failed to create composed SRV: " << util::log_hex(hr);
+        stereo_composed_rtv.reset();
+        stereo_composed_tex.reset();
+        return false;
+      }
+
+      stereo_composed_format = fmt;
+      return true;
+    }
+
+    void upload_stereo_depth_rg8(const stereo3d::DepthHudFrame &depth_frame) {
+      if (depth_frame.width <= 0 || depth_frame.height <= 0 ||
+          depth_frame.rg8.size() < static_cast<std::size_t>(depth_frame.width) * depth_frame.height * 2) {
+        return;
+      }
+
+      const UINT row_pitch = static_cast<UINT>(depth_frame.width) * 2u;
+      if (stereo_depth_tex &&
+          depth_frame.width == stereo_uploaded_depth_w &&
+          depth_frame.height == stereo_uploaded_depth_h) {
+        device_ctx->UpdateSubresource(stereo_depth_tex.get(), 0, nullptr, depth_frame.rg8.data(), row_pitch, 0);
+        return;
+      }
+
+      texture2d_t next_tex;
+      shader_res_t next_srv;
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = static_cast<UINT>(depth_frame.width);
+      desc.Height = static_cast<UINT>(depth_frame.height);
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_R8G8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      D3D11_SUBRESOURCE_DATA init_data {depth_frame.rg8.data(), row_pitch, 0};
+
+      if (SUCCEEDED(device->CreateTexture2D(&desc, &init_data, &next_tex)) &&
+          SUCCEEDED(device->CreateShaderResourceView(next_tex.get(), nullptr, &next_srv))) {
+        stereo_depth_srv = std::move(next_srv);
+        stereo_depth_tex = std::move(next_tex);
+        stereo_uploaded_depth_w = depth_frame.width;
+        stereo_uploaded_depth_h = depth_frame.height;
+      }
+    }
+
+    bool run_stereo_depth_pass(
+      shader_res_t &input_srv,
+      DXGI_FORMAT input_format,
+      shader_res_t *&out_srv,
+      DXGI_FORMAT &out_format
+    ) {
+      out_srv = nullptr;
+      out_format = DXGI_FORMAT_UNKNOWN;
+      if (!stereo_ai_enabled || !input_srv) {
+        return false;
+      }
+
+      const auto ctrl_gen = stereo3d_control::generation();
+      if (ctrl_gen != stereo_live_gen) {
+        const auto st = stereo3d_control::snapshot();
+        if (st.stream_active) {
+          stereo_cfg.separation = st.separation;
+          stereo_cfg.convergence = st.convergence;
+          stereo_cfg.hud_flatten = st.hud_flatten;
+          stereo_cfg.hud_strength = st.hud_strength;
+          stereo_cfg.depth_invert = st.depth_invert;
+          stereo_cfg.depth_debug = st.depth_debug;
+          stereo_cfg.eye_swap = st.eye_swap;
+          if (stereo_depth_engine) {
+            stereo_depth_engine->update_hud_settings(st.hud_flatten, st.hud_strength);
+          }
+        }
+        stereo_live_gen = ctrl_gen;
+      }
+
+      if (!stereo_depth_engine_init_attempted) {
+        stereo_depth_engine_init_attempted = true;
+        stereo3d::EngineConfig ecfg;
+        ecfg.model_dir = stereo_cfg.model_dir;
+        ecfg.depth_fps = stereo_cfg.depth_fps;
+        ecfg.hud_flatten = stereo_cfg.hud_flatten;
+        ecfg.hud_strength = stereo_cfg.hud_strength;
+        auto engine = std::make_unique<stereo3d::AsyncDepthEngine>();
+        std::string status;
+        if (engine->init(ecfg, status)) {
+          BOOST_LOG(info) << "Stereo3D: depth engine ready: "sv << status;
+          stereo_depth_engine = std::move(engine);
+        } else {
+          BOOST_LOG(error) << "Stereo3D: depth engine failed: "sv << status << "; using flat depth"sv;
+        }
+      }
+
+      const bool is_fp16 = (input_format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+      const bool is_sbs = (stereo_cfg.mode == 3 || stereo_cfg.mode == 4);
+
+      device_ctx->OMSetBlendState(blend_disable.get(), nullptr, 0xFFFFFFFFu);
+      device_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      ID3D11SamplerState *samp = sampler_linear.get();
+      device_ctx->PSSetSamplers(0, 1, &samp);
+
+      if (stereo_depth_engine) {
+        if (stereo_readback_pending_idx >= 0) {
+          auto *staging = stereo_readback_staging[stereo_readback_pending_idx].get();
+          D3D11_MAPPED_SUBRESOURCE mapped {};
+          const HRESULT map_hr = device_ctx->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+          if (SUCCEEDED(map_hr)) {
+            if (mapped.pData && mapped.RowPitch > 0) {
+              stereo_depth_engine->submit_frame(
+                static_cast<const std::uint8_t *>(mapped.pData),
+                stereo_rb_w,
+                stereo_rb_h,
+                static_cast<int>(mapped.RowPitch),
+                false
+              );
+            }
+            device_ctx->Unmap(staging, 0);
+            stereo_readback_pending_idx = -1;
+          } else if (map_hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+            stereo_readback_pending_idx = -1;
+          }
+        }
+
+        if (stereo_readback_pending_idx < 0 && stereo_depth_engine->wants_input_frame()) {
+          const stereo3d_downscale_params_t ds_params {is_fp16 ? 1 : 0, {0, 0, 0}};
+          if (update_dynamic_buffer(device_ctx.get(), stereo_downscale_cb.get(), ds_params)) {
+            ID3D11RenderTargetView *ds_rtv = stereo_downscale_rtv.get();
+            device_ctx->OMSetRenderTargets(1, &ds_rtv, nullptr);
+            device_ctx->VSSetShader(stereo_fullscreen_vs.get(), nullptr, 0);
+            ID3D11Buffer *rot_cb = display_rotation_cb.get();
+            device_ctx->VSSetConstantBuffers(1, 1, &rot_cb);
+            device_ctx->PSSetShader(stereo_downscale_ps.get(), nullptr, 0);
+            ID3D11Buffer *ds_cb = stereo_downscale_cb.get();
+            device_ctx->PSSetConstantBuffers(2, 1, &ds_cb);
+            ID3D11ShaderResourceView *in_srv = input_srv.get();
+            device_ctx->PSSetShaderResources(0, 1, &in_srv);
+            const D3D11_VIEWPORT ds_vp {0.0f, 0.0f, static_cast<FLOAT>(stereo_rb_w), static_cast<FLOAT>(stereo_rb_h), 0.0f, 1.0f};
+            device_ctx->RSSetViewports(1, &ds_vp);
+            device_ctx->Draw(3, 0);
+
+            ID3D11ShaderResourceView *null_srv = nullptr;
+            device_ctx->PSSetShaderResources(0, 1, &null_srv);
+            device_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            device_ctx->CopyResource(stereo_readback_staging[stereo_readback_write_idx].get(), stereo_downscale_tex.get());
+            stereo_readback_pending_idx = stereo_readback_write_idx;
+            stereo_readback_write_idx ^= 1;
+          }
+        }
+
+        if (stereo_depth_engine->fetch_latest_rg8(stereo_latest_rg8)) {
+          upload_stereo_depth_rg8(stereo_latest_rg8);
+        }
+      }
+
+      DXGI_FORMAT target_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+      bool output_sdr_tonemap = false;
+      if (is_sbs) {
+        if (is_fp16) {
+          target_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        } else if (input_format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+          target_fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+        }
+      } else if (is_fp16) {
+        output_sdr_tonemap = true;
+      }
+
+      if (!ensure_stereo_composed_target(target_fmt)) {
+        return false;
+      }
+
+      const stereo3d_compose_params_t compose_params {
+        (stereo_cfg.mode & 0xFF) |
+          (stereo_cfg.depth_invert ? 512 : 0) |
+          (stereo_cfg.eye_swap ? 1024 : 0) |
+          (stereo_cfg.depth_debug ? 2048 : 0),
+        stereo_cfg.separation,
+        stereo_cfg.convergence,
+        stereo_cfg.convergence,
+        0.01f,
+        1.0f / static_cast<float>(std::max(1, stereo_src_w)),
+        1.0f / static_cast<float>(std::max(1, stereo_src_h)),
+        2.0f / static_cast<float>(std::max(2, stereo_active_w)),
+        1.0f / static_cast<float>(std::max(2, stereo_active_h)),
+        is_fp16 ? 1 : 0,
+        stereo_rotate_steps,
+        output_sdr_tonemap ? 1 : 0,
+      };
+      if (!update_dynamic_buffer(device_ctx.get(), stereo_compose_cb.get(), compose_params)) {
+        return false;
+      }
+
+      ID3D11RenderTargetView *comp_rtv = stereo_composed_rtv.get();
+      device_ctx->OMSetRenderTargets(1, &comp_rtv, nullptr);
+      device_ctx->VSSetShader(stereo_fullscreen_vs.get(), nullptr, 0);
+      ID3D11Buffer *zero_rot = zero_rotation_cb.get();
+      device_ctx->VSSetConstantBuffers(1, 1, &zero_rot);
+      device_ctx->PSSetShader(stereo_compose_ps.get(), nullptr, 0);
+      ID3D11Buffer *comp_cb = stereo_compose_cb.get();
+      device_ctx->PSSetConstantBuffers(2, 1, &comp_cb);
+      ID3D11ShaderResourceView *srvs[2] {input_srv.get(), stereo_depth_srv.get()};
+      device_ctx->PSSetShaderResources(0, 2, srvs);
+      const D3D11_VIEWPORT comp_vp {0.0f, 0.0f, static_cast<FLOAT>(stereo_active_w), static_cast<FLOAT>(stereo_active_h), 0.0f, 1.0f};
+      device_ctx->RSSetViewports(1, &comp_vp);
+      device_ctx->Draw(3, 0);
+
+      ID3D11ShaderResourceView *null_srvs[2] {nullptr, nullptr};
+      device_ctx->PSSetShaderResources(0, 2, null_srvs);
+      ID3D11Buffer *null_cb = nullptr;
+      device_ctx->PSSetConstantBuffers(2, 1, &null_cb);
+      device_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+
+      out_srv = &stereo_composed_srv;
+      out_format = target_fmt;
+      return true;
+    }
+#endif
+
     // Keep the underlying D3D device/context alive until after all dependent resources have been released.
     device_t device;
     device_ctx_t device_ctx;
+
+    platf::stereo_depth_config_t stereo_cfg {};
+    buf_t display_rotation_cb;
+    buf_t zero_rotation_cb;
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    std::unique_ptr<stereo3d::AsyncDepthEngine> stereo_depth_engine;
+    vs_t stereo_fullscreen_vs;
+    ps_t stereo_downscale_ps;
+    ps_t stereo_compose_ps;
+    buf_t stereo_downscale_cb;
+    buf_t stereo_compose_cb;
+    texture2d_t stereo_depth_tex;
+    shader_res_t stereo_depth_srv;
+    texture2d_t stereo_downscale_tex;
+    render_target_t stereo_downscale_rtv;
+    texture2d_t stereo_readback_staging[2];
+    texture2d_t stereo_composed_tex;
+    render_target_t stereo_composed_rtv;
+    shader_res_t stereo_composed_srv;
+    DXGI_FORMAT stereo_composed_format = DXGI_FORMAT_UNKNOWN;
+    stereo3d::DepthHudFrame stereo_latest_rg8 {};
+    std::uint64_t stereo_live_gen = 0;
+    int stereo_src_w = 0;
+    int stereo_src_h = 0;
+    int stereo_rb_w = 0;
+    int stereo_rb_h = 0;
+    int stereo_active_w = 0;
+    int stereo_active_h = 0;
+    int stereo_rotate_steps = 0;
+    int stereo_uploaded_depth_w = 0;
+    int stereo_uploaded_depth_h = 0;
+    int stereo_readback_pending_idx = -1;
+    int stereo_readback_write_idx = 0;
+    bool stereo_ai_enabled = false;
+    bool stereo_depth_engine_init_attempted = false;
+#endif
 
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
     // NVIDIA TrueHDR (RTX HDR) SDR->HDR. Lazily created on the first HDR frame.
@@ -2046,6 +2563,10 @@ namespace platf::dxgi {
       return base.convert(img_base, converted_frame);
     }
 
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) override {
+      base.configure_stereo_depth(cfg);
+    }
+
     void apply_colorspace() override {
       base.apply_colorspace(colorspace, rtx_hdr_active);
     }
@@ -2182,6 +2703,10 @@ namespace platf::dxgi {
 
     int convert(platf::img_t &img_base) override {
       return base.convert(img_base, converted_frame);
+    }
+
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) override {
+      base.configure_stereo_depth(cfg);
     }
 
   private:
@@ -2425,6 +2950,10 @@ namespace platf::dxgi {
         amf_d3d->cancel_input_texture_for_render();
       }
       return result;
+    }
+
+    void configure_stereo_depth(const platf::stereo_depth_config_t &cfg) override {
+      base.configure_stereo_depth(cfg);
     }
 
   private:
@@ -3296,6 +3825,10 @@ namespace platf::dxgi {
     compile_pixel_shader_helper(cursor_ps);
     compile_pixel_shader_helper(cursor_ps_normalize_white);
     compile_vertex_shader_helper(cursor_vs);
+#ifdef SUNSHINE_BUILD_STEREO_DEPTH
+    compile_pixel_shader_helper(stereo3d_downscale_ps);
+    compile_pixel_shader_helper(stereo3d_compose_ps);
+#endif
 
     BOOST_LOG(info) << "Compiled shaders"sv;
 

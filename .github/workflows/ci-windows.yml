@@ -296,6 +296,7 @@ jobs:
       VIBEPOLLO_DEPS_DIR: ${{ github.workspace }}\.vibepollo-deps
       WEBRTC_ROOT: ${{ github.workspace }}\.vibepollo-deps\libwebrtc\out
       TRUEHDR_RUNTIME_ROOT: ${{ github.workspace }}\.vibeshine-deps\truehdr-runtime
+      NCNN_INSTALL_DIR: ${{ github.workspace }}\.vibepollo-deps\ncnn-install
     defaults:
       run:
         shell: msys2 {0}
@@ -648,6 +649,45 @@ jobs:
             Remove-Item Env:DAILY_GAMEPAD_PFX_BASE64, Env:DAILY_GAMEPAD_PFX_PASSWORD -ErrorAction SilentlyContinue
           }
 
+      - name: Cache static ncnn (Vulkan/SimpleVK)
+        id: cache-ncnn
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
+        with:
+          path: ${{ env.NCNN_INSTALL_DIR }}
+          key: ncnn-20261020-${{ matrix.msystem }}-simplevk-noomp-v1
+
+      - name: Build static ncnn (Vulkan/SimpleVK)
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          TEMP_U=$(cygpath -u "$RUNNER_TEMP")
+          NCNN_PREFIX_U=$(cygpath -u "$NCNN_INSTALL_DIR")
+          mkdir -p "$TEMP_U/ncnn-src" "$NCNN_PREFIX_U"
+          curl -fsSL -o "$TEMP_U/ncnn.zip" \
+            https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip
+          (cd "$TEMP_U/ncnn-src" && cmake -E tar xf "$TEMP_U/ncnn.zip")
+          NCNN_SRC="$TEMP_U/ncnn-src/ncnn-20261020-full-source"
+          if [ ! -f "$NCNN_SRC/CMakeLists.txt" ]; then
+            NCNN_SRC=$(grep -l "project(ncnn)" "$TEMP_U/ncnn-src"/*/CMakeLists.txt "$TEMP_U/ncnn-src/CMakeLists.txt" 2>/dev/null | head -n1 | xargs dirname)
+          fi
+          echo "Building static ncnn from $NCNN_SRC into $NCNN_PREFIX_U"
+          cmake -G Ninja -S "$NCNN_SRC" -B "$TEMP_U/ncnn-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$NCNN_PREFIX_U" \
+            -DNCNN_SHARED_LIB=OFF \
+            -DNCNN_VULKAN=ON \
+            -DNCNN_SIMPLEVK=ON \
+            -DNCNN_SYSTEM_GLSLANG=OFF \
+            -DNCNN_OPENMP=OFF \
+            -DNCNN_THREADS=ON \
+            -DNCNN_BUILD_TOOLS=OFF \
+            -DNCNN_BUILD_EXAMPLES=OFF \
+            -DNCNN_BUILD_BENCHMARK=OFF \
+            -DNCNN_BUILD_TESTS=OFF \
+            -DNCNN_INSTALL_SDK=ON
+          cmake --build "$TEMP_U/ncnn-build" --target install -j"$CMAKE_BUILD_PARALLEL_LEVEL"
+
       - name: Build Windows
         shell: msys2 {0}
         env:
@@ -715,6 +755,7 @@ jobs:
             -DBUILD_VIRTUALDISPLAY_VULKAN_LAYER=OFF \
             -DBUILD_DOCS=OFF \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(cygpath -u "${NCNN_INSTALL_DIR}")" \
             -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -g -gdwarf-4" \
             -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -g -gdwarf-4" \
             -DSUNSHINE_ENABLE_WEBRTC=ON \

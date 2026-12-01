@@ -2173,6 +2173,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET libinputtino)
     endif()
 endif()
 
+if(WIN32)
+    add_executable(test_stereo3d_windows_shaders test_stereo3d_windows_shaders.cpp)
+    target_compile_definitions(test_stereo3d_windows_shaders PRIVATE
+        "STEREO3D_TEST_DOWNSCALE_SHADER_PATH=L\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src_assets/windows/assets/shaders/directx/stereo3d_downscale_ps.hlsl\""
+        "STEREO3D_TEST_COMPOSE_SHADER_PATH=L\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src_assets/windows/assets/shaders/directx/stereo3d_compose_ps.hlsl\"")
+    target_link_libraries(test_stereo3d_windows_shaders PRIVATE d3dcompiler)
+    add_test(NAME stereo3d_windows_shaders COMMAND test_stereo3d_windows_shaders)
+    set_tests_properties(stereo3d_windows_shaders PROPERTIES LABELS "component;shader")
+endif()
+
 if(WIN32 AND TARGET pyrowave::capi)
     add_executable(test_pyrowave_windows_shaders test_pyrowave_windows_shaders.cpp)
     target_compile_definitions(test_pyrowave_windows_shaders PRIVATE
