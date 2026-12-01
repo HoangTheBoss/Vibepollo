@@ -956,7 +956,7 @@ namespace platf::dxgi {
       }
 #endif
 #ifdef SUNSHINE_BUILD_STEREO_DEPTH
-      shader_res_t *stereo_composed_input_res = nullptr;
+      ID3D11ShaderResourceView **stereo_composed_input_res = nullptr;
       bool stereo_composed = false;
       if (stereo_ai_enabled) {
         DXGI_FORMAT composed_format = DXGI_FORMAT_UNKNOWN;
@@ -2206,14 +2206,14 @@ namespace platf::dxgi {
     }
 
     bool run_stereo_depth_pass(
-      shader_res_t &input_srv,
+      ID3D11ShaderResourceView *input_srv_raw,
       DXGI_FORMAT input_format,
-      shader_res_t *&out_srv,
+      ID3D11ShaderResourceView **&out_srv,
       DXGI_FORMAT &out_format
     ) {
       out_srv = nullptr;
       out_format = DXGI_FORMAT_UNKNOWN;
-      if (!stereo_ai_enabled || !input_srv) {
+      if (!stereo_ai_enabled || !input_srv_raw) {
         return false;
       }
 
@@ -2293,8 +2293,7 @@ namespace platf::dxgi {
             device_ctx->PSSetShader(stereo_downscale_ps.get(), nullptr, 0);
             ID3D11Buffer *ds_cb = stereo_downscale_cb.get();
             device_ctx->PSSetConstantBuffers(2, 1, &ds_cb);
-            ID3D11ShaderResourceView *in_srv = input_srv.get();
-            device_ctx->PSSetShaderResources(0, 1, &in_srv);
+            device_ctx->PSSetShaderResources(0, 1, &input_srv_raw);
             const D3D11_VIEWPORT ds_vp {0.0f, 0.0f, static_cast<FLOAT>(stereo_rb_w), static_cast<FLOAT>(stereo_rb_h), 0.0f, 1.0f};
             device_ctx->RSSetViewports(1, &ds_vp);
             device_ctx->Draw(3, 0);
@@ -2358,7 +2357,7 @@ namespace platf::dxgi {
       device_ctx->PSSetShader(stereo_compose_ps.get(), nullptr, 0);
       ID3D11Buffer *comp_cb = stereo_compose_cb.get();
       device_ctx->PSSetConstantBuffers(2, 1, &comp_cb);
-      ID3D11ShaderResourceView *srvs[2] {input_srv.get(), stereo_depth_srv.get()};
+      ID3D11ShaderResourceView *srvs[2] {input_srv_raw, stereo_depth_srv.get()};
       device_ctx->PSSetShaderResources(0, 2, srvs);
       const D3D11_VIEWPORT comp_vp {0.0f, 0.0f, static_cast<FLOAT>(stereo_active_w), static_cast<FLOAT>(stereo_active_h), 0.0f, 1.0f};
       device_ctx->RSSetViewports(1, &comp_vp);
