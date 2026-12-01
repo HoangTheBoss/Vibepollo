@@ -56,8 +56,8 @@ float3 sample_src_supersampled(float2 uv)
 float3 tonemap_fp16_to_sdr(float3 rgb)
 {
     float3 hdr = max(rgb, float3(0.0, 0.0, 0.0));
-    float3 mapped = max(hdr / (hdr + float3(1.0, 1.0, 1.0)), float3(0.0, 0.0, 0.0));
-    return pow(mapped, 1.0 / 2.2);
+    float3 mapped = hdr / (hdr + float3(1.0, 1.0, 1.0));
+    return pow(abs(mapped), 1.0 / 2.2);
 }
 
 float luma_for_guide(float3 rgb)
@@ -152,7 +152,7 @@ float4 main_ps(vertex_t input) : SV_Target
         d_max = max(d_max, sd);
     }
 
-    float h_dist = pow(max(abs(uv.x - 0.5) * 2.0, 0.0), 1.5);
+    float h_dist = pow(abs((uv.x - 0.5) * 2.0), 1.5);
     float vignette = 1.0 - smoothstep(0.75, 1.0, h_dist);
     float shift = separation * (d_max - convergence) * vignette * (1.0 - center_d.y) * eye;
     float2 warped_uv = float2(saturate(uv.x - shift), uv.y);

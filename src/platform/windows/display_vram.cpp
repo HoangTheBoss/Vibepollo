@@ -1444,9 +1444,6 @@ namespace platf::dxgi {
           return -1;
       }
 
-#undef create_vertex_shader_helper
-#undef create_pixel_shader_helper
-
       auto out_width = width;
       auto out_height = height;
 
@@ -1572,6 +1569,9 @@ namespace platf::dxgi {
                         << " active_out=" << stereo_active_w << 'x' << stereo_active_h;
       }
 #endif
+
+#undef create_vertex_shader_helper
+#undef create_pixel_shader_helper
 
       output_y_or_yuv_rtv_format = DXGI_FORMAT_UNKNOWN;
       output_uv_rtv_format = DXGI_FORMAT_UNKNOWN;

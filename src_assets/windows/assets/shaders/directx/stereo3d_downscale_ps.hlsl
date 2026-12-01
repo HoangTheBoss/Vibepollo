@@ -13,8 +13,8 @@ float4 main_ps(vertex_t input) : SV_Target
     float3 rgb = image.SampleLevel(def_sampler, saturate(input.tex_coord), 0.0).rgb;
     if (is_fp16 != 0) {
         float3 hdr = max(rgb, float3(0.0, 0.0, 0.0));
-        float3 mapped = max(hdr / (hdr + float3(1.0, 1.0, 1.0)), float3(0.0, 0.0, 0.0));
-        rgb = pow(mapped, 1.0 / 2.2);
+        float3 mapped = hdr / (hdr + float3(1.0, 1.0, 1.0));
+        rgb = pow(abs(mapped), 1.0 / 2.2);
     } else {
         rgb = saturate(rgb);
     }
